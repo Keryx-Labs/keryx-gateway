@@ -1,4 +1,4 @@
-# Keryx Gateway v0.1 and ElizaOS
+# Keryx Gateway and ElizaOS
 
 The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, submits it through the public explorer API, and polls it until the encrypted answer opens. Set `KERYX_AGENT_RPC_URL` to submit and read blocks through a trusted node instead, or `KERYX_API_URL` to go through a Keryx relay.
 
@@ -12,7 +12,7 @@ $env:KERYX_AGENT_DATA_DIR = Join-Path (Get-Location) 'keryx-wallet-gateway-testn
 cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-agent -- init
 ```
 
-Fund the returned demo wallet address with testnet KRX. The wallet needs enough spendable funds for the request plus the change output described in the [native client guide](../../README.md#call-the-native-api-from-an-agent). Set a private gateway token and the maximum cost in sompi. This example allows up to 1.8 KRX per request, the minimum cost of tier 2.
+Fund the returned demo wallet address with testnet KRX. The wallet needs enough spendable funds for the request plus the change output described in the [gateway quick start](../../README.md#quick-start-with-the-gateway). Set a private gateway token and the maximum cost in sompi. This example allows up to 1.8 KRX per request, the minimum cost of tier 2.
 
 ```powershell
 $env:KERYX_GATEWAY_API_KEY = 'replace-with-your-private-demo-token'

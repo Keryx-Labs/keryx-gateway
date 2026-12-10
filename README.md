@@ -1,32 +1,257 @@
-# Keryx Agent API 0.3
+# Keryx Gateway
 
-Keryx Agent API provides a public HTTP API and an MCP server for Keryx inference requests. Claude Code, Codex, VS Code with Copilot, Cursor, Cline, and Gemini CLI can connect over HTTPS with an API key. In hosted mode, the service prepares transactions and manages a dedicated wallet for each account. For connection instructions and client configuration examples, see [MCP.md](MCP.md).
+Keryx Gateway lets an AI agent, an application or a coding assistant use the open models served by Keryx miners. Every answer is a paid request on the Keryx network: the prompt travels sealed to the miners, and the reply comes back with an on-chain receipt.
 
-The native `/v1/requests` endpoints accept transactions signed by the caller. In native mode, the agent keeps the wallet on its own machine. The hosting domain and Keryx node configuration apply to both modes.
+The repository holds three programs.
 
-The Rust gateway serves H18 chat models through the OpenAI Chat Completions format, and H18 decision models through `/v1/decide`. It shares the native wallet code and reaches Keryx through the public explorer API by default (`KERYX_EXPLORER_URL` overrides it). Set `KERYX_AGENT_RPC_URL` to use a trusted Keryx node instead, or `KERYX_API_URL` to go through a relay. [Agent framework examples](examples/README.md) · [ElizaOS demonstration](examples/elizaos/README.md) · [ElizaOS plugin, no gateway needed](plugins/elizaos/README.md)
+| Program | What it is for | Who holds the wallet |
+| --- | --- | --- |
+| `keryx-gateway` | An OpenAI-compatible HTTP API on your own machine: chat, tool calling and typed decisions. No Keryx node to run. | You, on your machine |
+| `keryx-agent-api` | A hosted service for several users: an MCP server for coding assistants, and a relay for signed requests. Needs a Keryx node. | The operator, one wallet per account |
+| `keryx-agent` | The wallet component behind both, and a command-line client. | You, on your machine |
 
-| Path | Purpose |
-| --- | --- |
-| `bin/windows-amd64/keryx-agent-api.exe` | Windows x64 API server |
-| `bin/linux-amd64/keryx-agent-api` | Linux x86-64 API server |
-| `bin/windows-amd64/keryx-agent.exe` | Windows wallet component and native command-line client |
-| `bin/windows-amd64/keryx-gateway.exe` | OpenAI-compatible H18 chat gateway |
-| `agent/` | Wallet component and native client source for Windows and Linux |
-| `relay/` | Server source and OpenAPI specification |
-| `Caddyfile` | HTTPS reverse proxy configuration |
+Most users only need `keryx-gateway`. Operators who want to offer Keryx to Claude Code, Codex, Cursor and other assistants run `keryx-agent-api`; see [MCP.md](MCP.md).
 
 ## Download
 
-Each [release](https://github.com/Keryx-Labs/keryx-gateway/releases) carries a package for Linux x86-64, Windows x64, macOS Apple silicon and macOS Intel. A package holds `keryx-gateway`, `keryx-agent`, `keryx-agent-api`, this README, `MCP.md`, the Caddyfile, the client configs and `SHA256SUMS`. Check the binaries against `SHA256SUMS` before the first run.
+Each [release](https://github.com/Keryx-Labs/keryx-gateway/releases) carries a package for Linux x86-64, Windows x64, macOS Apple silicon and macOS Intel. A package holds the three programs, this README, `MCP.md`, the Caddyfile, the client configs and `SHA256SUMS`. Check the binaries against `SHA256SUMS` before the first run.
 
 The macOS binaries are not signed. After unpacking, clear the quarantine flag with `xattr -dr com.apple.quarantine .` from the package folder.
 
-The commands in this README use the `bin/<platform>/` paths of a source build; with a package, run the same binaries from the package folder.
+To build the programs yourself, see [Build from source](#build-from-source).
+
+## Quick start with the gateway
+
+The commands below are for Linux and macOS, run from the package folder. On Windows, use the `.exe` programs and set variables with `$env:NAME = 'value'` in PowerShell.
+
+**1. Create the wallet and fund it.**
+
+```bash
+export KERYX_AGENT_DATA_DIR="$PWD/keryx-wallet-mainnet"
+./keryx-agent init
+```
+
+`init` prints the wallet address. Send KRX to it. The wallet needs the cost of a request plus at least 1 KRX for the change output, which returns to the wallet. Keep the `keryx-wallet-mainnet` folder private and backed up: it holds the wallet key and the secrets that open the answers.
+
+**2. Start the gateway.**
+
+```bash
+export KERYX_GATEWAY_API_KEY='choose-a-private-token'
+export KERYX_GATEWAY_MAX_COST_SOMPI=500000000
+export KERYX_GATEWAY_DAILY_LIMIT_SOMPI=5000000000
+./keryx-gateway
+```
+
+One KRX is 100,000,000 sompi, so this allows 5 KRX per request and 50 KRX per UTC day. The gateway listens on `http://127.0.0.1:8788`. It reaches Keryx through the public explorer API, so no node is needed.
+
+**3. Ask a question.**
+
+```bash
+curl http://127.0.0.1:8788/v1/chat/completions \
+  -H "Authorization: Bearer choose-a-private-token" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "keryx-t2", "messages": [{"role": "user", "content": "Explain proof-of-work in one sentence."}]}'
+```
+
+The reply follows the OpenAI Chat Completions format, with one more field, `keryx`, the receipt of the request. An answer typically arrives in 4 to 8 seconds.
+
+Any OpenAI client works by setting its base URL to `http://127.0.0.1:8788/v1` and its API key to the gateway token.
+
+## Models
+
+`GET /v1/models` lists the chat models that have miners serving them. Tiers 0 and 1 answer typed decisions; tiers 2 to 7 answer chat. A higher tier is a larger model and costs more.
+
+| Model | Use | Route |
+| --- | --- | --- |
+| `keryx-t0`, `keryx-t1` | Typed decisions | `POST /v1/decide` |
+| `keryx-t2` to `keryx-t7` | Chat and tool calling | `POST /v1/chat/completions` |
+
+Costs are set by the network. As a reference, on mainnet in December 2026 a tier 0 decision cost 0.80 KRX, a tier 2 chat request 1.80 KRX and a tier 7 chat request 4.30 KRX.
+
+## Chat
+
+`POST /v1/chat/completions` accepts a model and text messages and returns one assistant reply.
+
+- `max_tokens` or `max_completion_tokens` sets the answer length. The default is 256 and the limit is 4096.
+- `stream: true` returns the answer as server-sent events. The network delivers a complete answer, so the text arrives in one piece rather than word by word.
+- Sampling is controlled by the miner. Only one choice is returned (`n` above 1 is refused).
+- Every prompt starts with the current UTC date.
+
+### Tool calling
+
+Tool calling follows the OpenAI format: `tools`, `tool_choice` (`auto`, `none`, `required` or a named function), `parallel_tool_calls`, assistant `tool_calls` and `tool` messages, and the older `functions` and `function_call`. The model is asked to reply with a JSON tool call, and the gateway returns it as `tool_calls` with `finish_reason: "tool_calls"`. An answer that names an unknown tool, or is not valid JSON, comes back as plain text.
+
+Each step of a tool loop is a separate paid request.
+
+### Web search
+
+`KERYX_GATEWAY_WEB` attaches web search results to the prompt: `off` (default), `auto` (only messages that need current information) or `on` (every message). A request that carries `web_search_options` always searches. The sources come back as `url_citation` annotations and in `keryx.web_sources`.
+
+The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`); the prompt itself stays sealed. When a request asks for a search and the search returns nothing, the gateway answers `503 web_search_unavailable` before anything is paid.
+
+## Decisions
+
+`POST /v1/decide` asks a decision model to pick among options and returns a probability for each one. A program can act on the result without parsing free text.
+
+```bash
+curl http://127.0.0.1:8788/v1/decide \
+  -H "Authorization: Bearer choose-a-private-token" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "keryx-t1", "type": "choice",
+       "state": "The server disk is 97% full and writes are failing.",
+       "options": [{"key": "wait", "description": "do nothing"},
+                   {"key": "cleanup", "description": "free disk space now"},
+                   {"key": "reboot", "description": "reboot the server"}]}'
+```
+
+| Field | Required | Values |
+| --- | --- | --- |
+| `type` | yes | `yes_no`, `choice` or `score` |
+| `state` | yes | The situation to judge |
+| `instructions` | no | How to decide |
+| `options` | for `choice` and `score` | A list of `key` and `description`. A `choice` option needs a key, a `score` option a description. `yes_no` defaults to `false` then `true`. |
+| `model` | no | `keryx-t0` or `keryx-t1` (default) |
+
+The response holds `selected` and `options`, each with its `index`, `key`, `description`, `score` and `probability`, and the `keryx` receipt.
+
+## The receipt
+
+Every successful answer carries a `keryx` object.
+
+| Field | Meaning |
+| --- | --- |
+| `network` | `mainnet` or `testnet-10` |
+| `model_id` | Hash of the model that answered |
+| `request_transaction_id` | The sealed request on Keryx |
+| `response_transaction_id` | The miners' answer. `null` when the gateway reads through the explorer API, which does not provide it. |
+| `accepting_block` | The block that accepted the answer |
+| `cost_sompi` | What the request cost |
+
+## Spending protection and retries
+
+- **Per-request cap.** A model that costs more than `KERYX_GATEWAY_MAX_COST_SOMPI` is refused with `402 spending_limit`.
+- **Daily cap.** Once `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` would be exceeded for the UTC day, requests are refused with `429 daily_limit_reached`.
+- **Refused before payment.** A wrong token, an unknown model, a malformed request or a cap that would be exceeded costs nothing.
+- **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request.
+
+The gateway handles the requests of one agent. It prepares one request at a time from its wallet; calls sent at the same moment can be refused with `429 gateway_busy` or `422 preparation_failed`, and can be sent again.
+
+## Gateway settings
+
+| Variable | Default and usage |
+| --- | --- |
+| `KERYX_GATEWAY_API_KEY` | Required. The bearer token clients must send. |
+| `KERYX_GATEWAY_MAX_COST_SOMPI` | Required. The most one request may cost. |
+| `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` | No limit. The most the gateway may spend per UTC day. |
+| `KERYX_AGENT_DATA_DIR` | `keryx-wallet-<network>`. The wallet folder. |
+| `KERYX_NETWORK` | `mainnet`. Set it to `testnet-10` for testnet. |
+| `KERYX_GATEWAY_ADDR` | `127.0.0.1:8788`. The listen address. |
+| `KERYX_GATEWAY_WAIT_SECONDS` | `120`. How long to wait for an answer, from 3 to 600. |
+| `KERYX_GATEWAY_WEB` | `off`. `auto` or `on` to attach web search results. |
+| `KERYX_GATEWAY_WEB_ENDPOINT` | `https://keryx-labs.com/web/search`. |
+| `KERYX_EXPLORER_URL` | `https://keryx-labs.com` on mainnet, `https://testnet.keryx-labs.com` on testnet-10. |
+| `KERYX_AGENT_RPC_URL` | Unset. Set it to reach Keryx through your own node instead of the explorer API. |
+| `KERYX_API_URL` | Unset. Set it to submit through a Keryx relay (`keryx-agent-api`). |
+
+The gateway listens on the local interface only. To reach it from another machine, put it behind an HTTPS reverse proxy and keep the token private.
+
+## Agent frameworks
+
+These frameworks have been run against the gateway on mainnet. Each links to a short example in [examples/](examples/README.md).
+
+| Framework | Example |
+| --- | --- |
+| OpenClaw | `examples/openclaw/openclaw.json5` |
+| OpenAI Agents SDK | `examples/openai-agents/agent.py`, and `agent_tool.py` for a tool loop |
+| LangGraph | `examples/langgraph/agent.py` |
+| CrewAI | `examples/crewai/crew.py` |
+| Mastra | `examples/mastra/agent.mjs` |
+| ElizaOS | [examples/elizaos](examples/elizaos/README.md), or the [plugin that needs no gateway](plugins/elizaos/README.md) |
+
+The examples disable client retries, because a retry without the same `Idempotency-Key` pays for a new request.
+
+## Coding assistants (MCP)
+
+`keryx-agent-api` serves an MCP endpoint for Claude Code, Codex, VS Code with Copilot, Cursor, Cline and Gemini CLI. The assistant gets four tools: `keryx_models`, `keryx_account`, `keryx_ask` and `keryx_result`. Each user has an account with its own wallet and spending limits, held by the operator.
+
+[MCP.md](MCP.md) explains how to connect an assistant and how to run the service. Claude Code has been run against it on mainnet, including a paid request; the other assistants use the same configuration and have not been tested live.
+
+## Run the hosted service
+
+This part is for operators of `keryx-agent-api`.
+
+The server needs a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`, listening for JSON wRPC on `127.0.0.1:24110` (add `--rpclisten-json=127.0.0.1:24110` to the node's command if needed). It listens for HTTP on `127.0.0.1:8787`.
+
+```bash
+KERYX_TRUST_CADDY=1 ./keryx-agent-api
+curl http://127.0.0.1:8787/v1/models
+```
+
+| Variable | Default and usage |
+| --- | --- |
+| `KERYX_NETWORK` | `mainnet`. Set it to `testnet-10` for testnet. |
+| `KERYX_RPC_URL` | `ws://127.0.0.1:24110` on mainnet and `ws://127.0.0.1:24210` on testnet-10. Use the JSON wRPC port. |
+| `KERYX_API_PORT` | `8787`. Update the Caddyfile if you change this port. |
+| `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. Holds request tracking, accounts and their wallets. |
+| `KERYX_TRUST_CADDY` | `0`. Set it to `1` with the supplied Caddyfile so the server rate-limits by the client IP reported by Caddy. |
+
+### Publish the service over HTTPS
+
+Point a domain to the host, install Caddy, allow inbound TCP on ports 80 and 443, and keep the node's wRPC listeners on the local interface. Caddy manages the certificate ([Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https)).
+
+```bash
+KERYX_DOMAIN=api.example.org caddy run --config ./Caddyfile --adapter caddyfile
+```
+
+From another connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the server and Caddy as host services. To create accounts and enable the `/mcp` endpoint, follow [MCP.md](MCP.md#set-up-the-hosted-service).
+
+### Native API
+
+Besides hosted accounts, the server relays requests that the caller has signed itself. The wallet stays on the caller's machine.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/models` | List models, eligible miners and the minimum cost in sompi |
+| `POST /v1/requests` | Submit an encrypted, signed Keryx `AiRequest` transaction |
+| `GET /v1/requests/{transaction_id}` | Get the request status and the encrypted Keryx responses |
+| `GET /openapi.json` | The OpenAPI specification |
+
+`keryx-agent` is the supplied client for this API:
+
+```bash
+export KERYX_API_URL=https://api.example.org
+./keryx-agent init
+printf '%s\n' 'Explain the role of Proof-of-Model in two sentences.' > prompt.txt
+./keryx-agent prepare 2 prompt.txt 180000000 128
+./keryx-agent submit TRANSACTION_ID
+./keryx-agent result TRANSACTION_ID
+```
+
+`prepare` takes the tier, the prompt file, the maximum cost in sompi and the token limit. It encrypts, signs and saves the transaction locally, and prints its ID. `submit` broadcasts it and `result` shows the decrypted answer once available. If a submission's outcome is uncertain, run `submit` again with the same transaction ID: the signed transaction is reused.
+
+For a decision, save a `decision` object ([example](MCP.md#decisions-on-h18)) to `decision.json` and run `keryx-agent prepare-decision 0 decision.json 80000000`, then the same `submit` and `result`. `keryx-agent export TRANSACTION_ID` prints the JSON that an HTTP integration can POST to `/v1/requests`.
+
+| Client variable | Default and usage |
+| --- | --- |
+| `KERYX_NETWORK` | `mainnet`. Use the same network as the server. |
+| `KERYX_API_URL` | `http://127.0.0.1:8787`. Use the public HTTPS URL for a remote server. |
+| `KERYX_AGENT_RPC_URL` | `ws://127.0.0.1:23110` on mainnet and `ws://127.0.0.1:23210` on testnet-10 with Borsh. |
+| `KERYX_AGENT_RPC_ENCODING` | `borsh`. Set it to `json` for a JSON wRPC listener. |
+| `KERYX_AGENT_DATA_DIR` | `keryx-wallet-<network>`. |
+
+### Request tracking and limits
+
+HTTP `202` means the server processed the submission. `broadcast_unconfirmed` means the node may have received the transaction, `submitted` that the node saw it. `confirmed` and `answered` use the virtual chain and a ten-confirmation threshold.
+
+The server tracks up to 4,096 requests: an accepted request for 48 hours, an unconfirmed submission for one hour. Wait at least three seconds between result checks. Requests are rate-limited by IP address; the server returns `429` or `503` when a limit is reached.
 
 ## Build from source
 
-Install Go 1.26 or later, Rust 1.96 or later, and a C compiler. On Windows x64, install the Visual Studio C++ Build Tools for the MSVC linker. Run these commands in PowerShell from the repository root.
+Install Go 1.26 or later, Rust 1.96 or later and a C compiler.
+
+On Linux x86-64, run `sh ./build-linux.sh` from the repository root. The three programs are built into `bin/linux-amd64/`.
+
+On Windows x64, install the Visual Studio C++ Build Tools and run these commands in PowerShell from the repository root.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path bin/windows-amd64 | Out-Null
@@ -38,138 +263,32 @@ Copy-Item agent/target/release/keryx-agent.exe bin/windows-amd64/
 Copy-Item agent/target/release/keryx-gateway.exe bin/windows-amd64/
 ```
 
-On Linux x86-64, run `sh ./build-linux.sh` from the repository root. The relay, wallet client, and gateway are built into `bin/linux-amd64/`.
+The Rust programs use the Keryx `v1.6.9-PoM` libraries and download their dependencies from GitHub and crates.io.
 
-## Start the API server
-
-The server defaults to mainnet. Use a synced Keryx node running `v1.6.9-PoM` that listens for JSON wRPC on `127.0.0.1:24110`. Add `--rpclisten-json=127.0.0.1:24110` to the node's startup command if you need to enable that listener. The API server listens for HTTP on `127.0.0.1:8787`. When using the supplied Caddy proxy, set `KERYX_TRUST_CADDY=1`.
-
-**Windows PowerShell**
-
-```powershell
-$env:KERYX_TRUST_CADDY = '1'
-.\bin\windows-amd64\keryx-agent-api.exe
-```
-
-**Linux**
-
-```bash
-chmod +x bin/linux-amd64/keryx-agent-api
-KERYX_TRUST_CADDY=1 ./bin/linux-amd64/keryx-agent-api
-```
-
-Check the model catalog with `curl.exe http://127.0.0.1:8787/v1/models` on Windows or `curl http://127.0.0.1:8787/v1/models` on Linux.
-
-The relay and wallet select the lineup by the node's virtual DAA score. H18 activates at 171,205,000 on mainnet and 3,000 on testnet-10. The five earlier models are available before activation. At activation the catalog switches to eight H18 models. Tiers 0 and 1 handle typed decisions, and tiers 2 through 7 handle chat. The `kind` field identifies the request type for each model.
-
-| Server variable | Default and usage |
-| --- | --- |
-| `KERYX_NETWORK` | `mainnet`. Set it to `testnet-10` for testnet. |
-| `KERYX_RPC_URL` | `ws://127.0.0.1:24110` on mainnet and `ws://127.0.0.1:24210` on testnet-10. Use the JSON wRPC port. |
-| `KERYX_API_PORT` | `8787`. Update the Caddyfile if you change this port. |
-| `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. The database persists request tracking across restarts. |
-| `KERYX_TRUST_CADDY` | `0`. Set it to `1` with the supplied Caddyfile so the relay rate-limits by the client IP reported by Caddy. |
-
-## Publish the service over HTTPS
-
-Point your domain or subdomain to the relay host. Install Caddy on that host, allow inbound TCP traffic on ports 80 and 443, and keep the node's wRPC listeners on the local interface. The Caddyfile forwards the client IP, and Caddy manages the HTTPS certificate. [Caddy automatic HTTPS documentation](https://caddyserver.com/docs/automatic-https)
-
-**Windows, in a second PowerShell window**
-
-```powershell
-$env:KERYX_DOMAIN = 'api.example.org'
-caddy.exe run --config .\Caddyfile --adapter caddyfile
-```
-
-**Linux, in a second terminal**
-
-```bash
-KERYX_DOMAIN=api.example.org caddy run --config ./Caddyfile --adapter caddyfile
-```
-
-Replace `api.example.org` with your domain. From another internet connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the relay and Caddy as host services.
-
-For hosted accounts and the `/mcp` endpoint, follow [MCP.md](MCP.md#set-up-the-hosted-service).
-
-## Call the native API from an agent
-
-| Public route | Purpose |
-| --- | --- |
-| `GET /v1/models` | List models, eligible miners, and the minimum cost in sompi |
-| `POST /v1/requests` | Submit an encrypted, signed Keryx `AiRequest` transaction |
-| `GET /v1/requests/{transaction_id}` | Get request status and encrypted Keryx responses |
-| `GET /openapi.json` | Get the OpenAPI specification for client integration |
-
-Any integration that can produce the native JSON for a signed `AiRequest` can use the relay. The supplied client uses a trusted Keryx node to read the wallet's unspent transaction outputs (UTXOs) and miners' keys. That node needs `--utxoindex` and can run on a different host from the relay. The agent operator chooses the trusted RPC endpoint.
-
-Run `keryx-agent init` to get the local wallet's public address and fund it on the selected network. Spendable funds must cover the request cost and a change output of at least 1 KRX. The change returns to the wallet. Keep `keryx-wallet-<network>` on the agent machine. It holds the wallet key and the secrets needed to decrypt responses.
-
-**Windows PowerShell**
-
-```powershell
-$env:KERYX_API_URL = 'https://api.example.org'
-$agent = '.\bin\windows-amd64\keryx-agent.exe'
-& $agent init
-
-$promptFile = Join-Path $PWD 'prompt.txt'
-[IO.File]::WriteAllText($promptFile, 'Explain the role of Proof-of-Model in two sentences.', [Text.UTF8Encoding]::new($false))
-$job = & $agent prepare 2 prompt.txt 180000000 128 | ConvertFrom-Json
-& $agent submit $job.transaction_id
-& $agent result $job.transaction_id
-```
-
-**Linux, after building the client**
-
-```bash
-export KERYX_API_URL=https://api.example.org
-agent=./agent/target/release/keryx-agent
-"$agent" init
-
-printf '%s\n' 'Explain the role of Proof-of-Model in two sentences.' > prompt.txt
-"$agent" prepare 2 prompt.txt 180000000 128
-"$agent" submit TRANSACTION_ID
-"$agent" result TRANSACTION_ID
-```
-
-In the Linux commands, replace `TRANSACTION_ID` with the ID returned by `prepare`. The example sets a maximum cost of 180,000,000 sompi, or 1.8 KRX. The `prepare` command encrypts, signs, and saves the transaction locally. The `submit` command broadcasts it. The `result` command displays the decrypted response once available. If the submission outcome is uncertain, retry `submit` with the **same transaction ID** to reuse the signed transaction.
-
-For an H18 decision, save the `decision` object from [the hosted API example](MCP.md#decisions-on-h18) to `decision.json` and run `keryx-agent prepare-decision 0 decision.json 80000000`. Use the same `submit` and `result` commands. The result gives `answer.decision.selected_index`, `positions`, and `scores` in option order. Select the option using its zero-based index.
-
-HTTP integrations can run `keryx-agent export TRANSACTION_ID` and POST the resulting JSON to `/v1/requests`. The export contains the network and the transaction. It can be broadcast as-is, and the local request state provides the keys needed for decryption.
-
-| Client variable | Default and usage |
-| --- | --- |
-| `KERYX_NETWORK` | `mainnet`. Use the same network as the relay. |
-| `KERYX_API_URL` | `http://127.0.0.1:8787`. Use the public HTTPS URL for a remote API. |
-| `KERYX_AGENT_RPC_URL` | `ws://127.0.0.1:23110` on mainnet and `ws://127.0.0.1:23210` on testnet-10 when using Borsh. |
-| `KERYX_AGENT_RPC_ENCODING` | `borsh`. Set it to `json` when connecting to a JSON wRPC listener. |
-| `KERYX_AGENT_DATA_DIR` | `keryx-wallet-<network>`. |
-
-## Request tracking and limits
-
-HTTP `202` means the relay processed the submission. The `broadcast_unconfirmed` status means the node may have received the transaction. The `submitted` status means the node saw it. The relay uses the virtual chain and a ten-confirmation threshold for `confirmed` and `answered`. Keryx audits follow their own cycle.
-
-The relay tracks up to 4,096 requests. It tracks an accepted request for 48 hours and an unconfirmed submission for one hour. The node must retain the blocks needed for tracking. Wait at least three seconds between result checks. The relay rate-limits requests by IP address and returns `429` or `503` when limits are reached or capacity is exhausted.
-
-## Run local tests and builds
-
-Run each command block from the repository root. The relay requires Go 1.26 or later. The tests include a simulated HTTP exchange with a transaction signed by the Keryx libraries and a response encrypted by the same libraries.
+### Tests
 
 ```text
 cd relay
 go test -mod=readonly ./...
-go build -mod=readonly -trimpath .
-```
 
-The wallet component builds on Windows and Linux with Rust 1.96 or later. It uses the Keryx `v1.6.9-PoM` libraries and downloads dependencies from GitHub and crates.io.
-
-```text
 cd agent
-cargo build --locked --release
 cargo test --locked
 ```
 
-The inference tests use synthetic requests, responses, and node replies. A live request with a funded account and an active miner still needs to be validated.
+The automated tests use synthetic requests, answers and node replies. Each framework example can also be run against a synthetic gateway; see [examples/README.md](examples/README.md#tests).
+
+## Repository layout
+
+| Path | Content |
+| --- | --- |
+| `agent/` | Rust source of `keryx-gateway` and `keryx-agent` |
+| `relay/` | Go source of `keryx-agent-api` and its OpenAPI specification |
+| `examples/` | Agent framework examples |
+| `plugins/elizaos/` | ElizaOS plugin that pays Keryx requests from the agent's own wallet |
+| `configs/` | MCP client configuration examples |
+| `Caddyfile` | HTTPS reverse proxy configuration |
+
+## References
 
 - [Keryx inference protocol and encryption](https://keryx-labs.com/whitepaper)
-- [Keryx node release used as the H18 protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.9-PoM)
+- [Keryx node release used as the protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.9-PoM)

@@ -531,7 +531,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("--version") => {
-            println!("Keryx Gateway 0.1.0");
+            println!("Keryx Gateway {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some(_) => anyhow::bail!("usage: keryx-gateway [--help|--version]"),
