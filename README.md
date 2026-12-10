@@ -6,11 +6,11 @@ The repository holds three programs.
 
 | Program | What it is for | Who holds the wallet |
 | --- | --- | --- |
-| `keryx-gateway` | An OpenAI-compatible HTTP API on your own machine: chat, tool calling and typed decisions. No Keryx node to run. | You, on your machine |
-| `keryx-agent-api` | A hosted service for several users: an MCP server for coding assistants, and a relay for signed requests. Needs a Keryx node. | The operator, one wallet per account |
+| `keryx-gateway` | An OpenAI-compatible HTTP API: chat, tool calling and typed decisions. Run it on your own machine, or host it and sell its requests for USDC with x402. No Keryx node to run. | You, or the operator who sells the requests |
+| `keryx-agent-api` | A hosted service for several users: an MCP server for coding assistants, and a relay for signed requests. Needs a Keryx node. | The operator, or each user through a deposit only they can withdraw |
 | `keryx-agent` | The wallet component behind both, and a command-line client. | You, on your machine |
 
-Most users only need `keryx-gateway`. Operators who want to offer Keryx to Claude Code, Codex, Cursor and other assistants run `keryx-agent-api`; see [MCP.md](MCP.md).
+Most users only need `keryx-gateway`. An agent that holds USDC rather than KRX can use a gateway that accepts [x402 payments](#pay-per-request-with-x402), with no account. Operators who want to offer Keryx to Claude Code, Codex, Cursor and other assistants run `keryx-agent-api`; see [MCP.md](MCP.md).
 
 ## Download
 

@@ -2,6 +2,8 @@
 
 Each framework reaches Keryx through a running `keryx-gateway` (see [the ElizaOS example](elizaos/README.md) to start one). Set two variables before running an example:
 
+A gateway that accepts x402 payments needs no API key: wrap the framework's HTTP client with an x402 client (for example `@x402/fetch` in Node), which pays each request in USDC when the gateway answers `402 Payment Required`. See [the README](../README.md#pay-per-request-with-x402).
+
 ```sh
 export KERYX_GATEWAY_URL=http://127.0.0.1:8788/v1
 export KERYX_GATEWAY_API_KEY=<the gateway's KERYX_GATEWAY_API_KEY>
