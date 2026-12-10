@@ -31,7 +31,7 @@ For a first chat request, try “Use Keryx to get a second opinion on this funct
 | `keryx_ask` | Submit chat or a decision with `tier`, `request_key`, `max_cost_sompi`, and either `prompt` or `decision`. Use `model_id` from the catalog to pin the selected model. |
 | `keryx_result` | Get the status and decrypted response for a request owned by the account |
 
-If a submission times out, retry with the **same `request_key` and parameters**. The service reuses the signed transaction. A new key starts a new billable request. Reserved amounts count toward the UTC day when the request was created, including preparations still pending. The wallet reserves inputs used in signed transactions to prevent concurrent reuse.
+If a submission times out, retry with the **same `request_key` and parameters**. The service reuses the signed transaction. A new key starts a new billable request. Reserved amounts count toward the UTC day when the request was created. A request the wallet could not prepare, for example on an unfunded wallet, releases its reservation. The wallet reserves inputs used in signed transactions to prevent concurrent reuse.
 
 The endpoint uses MCP Streamable HTTP with JSON responses and supports protocol versions 2025-03-26, 2025-06-18, and 2025-11-25. Poll `keryx_result` for requests that take longer. Tests cover authentication, tool calls, retries, and account isolation through simulated MCP exchanges. Live validation in each client with a synced Keryx node and active miners is still pending.
 

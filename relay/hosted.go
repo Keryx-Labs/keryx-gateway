@@ -347,6 +347,12 @@ func (h *hostedService) saveTask(a *account, task *hostedTask) error {
 	})
 }
 
+func (h *hostedService) dropTask(a *account, id string) error {
+	return h.server.registry.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(hostedBucket).Delete(taskKey(a, id))
+	})
+}
+
 func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (any, error) {
 	if input.Tier < 0 || input.Tier >= len(h18Models) || len(input.Key) < 1 || len(input.Key) > 128 {
 		return nil, errors.New("provide a request_key and tier 0 to 7")
@@ -429,6 +435,8 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 		preparedInput, _ := json.Marshal(prepared)
 		raw, err := h.agent.run(ctx, h.wallet(a), []string{"prepare-job", task.ID, modelID}, preparedInput)
 		if err != nil {
+			// Nothing was submitted: free the daily budget. A retry reserves again under the same ID.
+			_ = h.dropTask(a, task.ID)
 			return nil, err
 		}
 		var receipt struct {

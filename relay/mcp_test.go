@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type hostedWalletReplay struct {
@@ -187,13 +188,21 @@ func TestHostedMCPAccountRetryAndIsolation(t *testing.T) {
 	if !strings.Contains(res.Body.String(), `"isError":true`) {
 		t.Fatalf("expected saved preparation interruption: %s", res.Body)
 	}
-	// Simulate a reservation created by the original release, which had no model_id field.
+	// A failed preparation frees the daily budget.
 	key := sha256.Sum256([]byte("alice:same-question"))
-	saved, err := h.getTask(&account{ID: "alice"}, hex.EncodeToString(key[:]))
-	if err != nil {
+	taskID := hex.EncodeToString(key[:])
+	if _, err := h.getTask(&account{ID: "alice"}, taskID); !errors.Is(err, errUnknownRequest) {
+		t.Fatalf("failed preparation kept its reservation: %v", err)
+	}
+	// Simulate a reservation created by the original release, which had no model_id field.
+	var legacy askInput
+	rawArgs, _ := json.Marshal(args)
+	if err := json.Unmarshal(rawArgs, &legacy); err != nil {
 		t.Fatal(err)
 	}
-	saved.ModelID = ""
+	rawLegacy, _ := json.Marshal(legacy)
+	fingerprint := sha256.Sum256(rawLegacy)
+	saved := &hostedTask{ID: taskID, Fingerprint: hex.EncodeToString(fingerprint[:]), Cost: 80_000_000, Created: time.Now().UTC()}
 	if err := h.saveTask(&account{ID: "alice"}, saved); err != nil {
 		t.Fatal(err)
 	}
