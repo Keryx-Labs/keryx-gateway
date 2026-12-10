@@ -105,6 +105,10 @@ pub(crate) struct RequestInput {
 }
 
 impl RequestInput {
+    pub(crate) fn tier(&self) -> u8 {
+        self.tier
+    }
+
     pub(crate) fn allowed(&self) -> bool {
         let parts: Vec<&str> = std::iter::once(self.prompt.as_str())
             .chain(self.decision.iter().flat_map(DecisionInput::text_parts))

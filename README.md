@@ -142,6 +142,32 @@ Every successful answer carries a `keryx` object.
 
 The gateway handles the requests of one agent. It prepares one request at a time from its wallet; calls sent at the same moment can be refused with `429 gateway_busy` or `422 preparation_failed`, and can be sent again.
 
+## Pay per request with x402
+
+A gateway can also sell its requests to agents that hold no KRX. With x402 enabled, a request sent without the API key is answered with `402 Payment Required` and the price in USDC, on Base and on Solana. The agent signs a USDC payment and sends the request again with it; any x402 client library does this on its own. The gateway checks the payment, pays the Keryx request from its own wallet, and collects the USDC only once the answer is ready: a request that fails is never charged. Retrying with the same payment returns the same answer and is not charged twice. The operator's API key keeps working without payment.
+
+Payments are verified and settled by a facilitator, [PayAI](https://facilitator.payai.network) by default, which needs no account and pays the network fees. Set `KERYX_GATEWAY_X402_CONFIG` to a JSON file:
+
+```json
+{
+  "prices_usd": { "keryx-t0": "0.01", "keryx-t1": "0.02", "keryx-t2": "0.03", "keryx-t7": "0.08" },
+  "pay_to": {
+    "base": "0xYourBaseAddress",
+    "solana": "YourSolanaAddress"
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `prices_usd` | Price of one request per model, in USD. A model left out cannot be paid for. |
+| `pay_to` | Where USDC is received. Give `base`, `solana` or both; each given network is offered to agents. |
+| `facilitator` | Optional. Another x402 facilitator URL. |
+| `max_timeout_seconds` | Optional, default 300. How long a signed payment stays valid. |
+| `testnet` | Optional. `true` uses Base Sepolia and Solana devnet, for tests with free test USDC. |
+
+`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request.
+
 ## Gateway settings
 
 | Variable | Default and usage |
@@ -155,6 +181,7 @@ The gateway handles the requests of one agent. It prepares one request at a time
 | `KERYX_GATEWAY_WAIT_SECONDS` | `120`. How long to wait for an answer, from 3 to 600. |
 | `KERYX_GATEWAY_WEB` | `off`. `auto` or `on` to attach web search results. |
 | `KERYX_GATEWAY_WEB_ENDPOINT` | `https://keryx-labs.com/web/search`. |
+| `KERYX_GATEWAY_X402_CONFIG` | Unset. A JSON file that enables payment per request with x402; see above. |
 | `KERYX_EXPLORER_URL` | `https://keryx-labs.com` on mainnet, `https://testnet.keryx-labs.com` on testnet-10. |
 | `KERYX_AGENT_RPC_URL` | Unset. Set it to reach Keryx through your own node instead of the explorer API. |
 | `KERYX_API_URL` | Unset. Set it to submit through a Keryx relay (`keryx-agent-api`). |

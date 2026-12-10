@@ -9,6 +9,7 @@ default-run = "keryx-agent"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 flate2 = "1"
+base64 = "0.22"
 hex = "0.4"
 keryx-addresses = { git = "https://github.com/Keryx-Labs/keryx-node.git", rev = "45e65fc868f4e3743f6438faf359eb9e56edc1d8" }
 keryx-consensus-core = { git = "https://github.com/Keryx-Labs/keryx-node.git", rev = "45e65fc868f4e3743f6438faf359eb9e56edc1d8" }

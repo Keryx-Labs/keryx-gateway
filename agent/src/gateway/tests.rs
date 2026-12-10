@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Mutex};
+use std::{fs, path::PathBuf, sync::Mutex};
 
 const TEST_KEY: &str = "gateway-fixture-key";
 const TEST_REPLY: &str = "This is a synthetic Keryx reply.";
@@ -80,6 +80,7 @@ async fn start_fixture() -> (String, Observed, tokio::task::JoinHandle<()>) {
         Zeroizing::new(TEST_KEY.into()),
         180_000_000,
         web::Mode::Off,
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -599,5 +600,139 @@ async fn refuses_invalid_decisions_before_preparation() {
         .unwrap();
     assert_eq!(models["data"].as_array().unwrap().len(), 1);
     assert_eq!(models["data"][0]["id"], "keryx-t2");
+    server.abort();
+}
+
+/// A facilitator that accepts any payment whose payload says `"valid": true`, and counts calls.
+async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
+    use axum::routing::{get, post};
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let answer = |kind: &'static str, calls: Arc<Mutex<Vec<String>>>| {
+        post(move |Json(body): Json<Value>| async move {
+            calls.lock().unwrap().push(kind.to_owned());
+            assert_eq!(body["x402Version"], 2);
+            let valid = body["paymentPayload"]["payload"]["valid"] == true;
+            let network = body["paymentRequirements"]["network"].clone();
+            Json(match kind {
+                "verify" => json!({ "isValid": valid, "payer": "0xpayer" }),
+                _ => json!({ "success": valid, "transaction": "0xsettled", "network": network, "payer": "0xpayer" }),
+            })
+        })
+    };
+    let app = Router::new()
+        .route(
+            "/supported",
+            get(|| async {
+                Json(json!({ "kinds": [{
+                    "x402Version": 2, "scheme": "exact", "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+                    "extra": { "feePayer": "2wKupLR9q6wXYppw8Gr2NvWxKBUqm4PPJKkQfoxHDBg4", "transactionVersions": [0, 1] },
+                }] }))
+            }),
+        )
+        .route("/verify", answer("verify", calls.clone()))
+        .route("/settle", answer("settle", calls.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, calls)
+}
+
+#[tokio::test]
+async fn x402_charges_after_the_answer_and_only_once() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (facilitator, calls) = mock_facilitator().await;
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("x402.json");
+    fs::write(
+        &settings,
+        json!({
+            "facilitator": facilitator, "testnet": true,
+            "prices_usd": { "keryx-t1": "0.02", "keryx-t2": "0.05" },
+            "pay_to": { "base": format!("0x{}", "ab".repeat(20)), "solana": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned())
+        .await
+        .unwrap();
+    let seen = Observed::default();
+    let app = Gateway::router(
+        Fixture(seen.clone()),
+        Zeroizing::new(TEST_KEY.into()),
+        180_000_000,
+        web::Mode::Off,
+        Some(x402),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = crate::relay_client().unwrap();
+    let chat = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] });
+    let send = |signature: Option<String>, auth: Option<&str>| {
+        let mut request = client.post(format!("{base}/chat/completions")).json(&chat);
+        if let Some(signature) = signature {
+            request = request.header("PAYMENT-SIGNATURE", signature);
+        }
+        if let Some(auth) = auth {
+            request = request.bearer_auth(auth);
+        }
+        request.send()
+    };
+    let decode = |text: &str| -> Value { serde_json::from_slice(&STANDARD.decode(text).unwrap()).unwrap() };
+
+    // The model list shows USD prices without a key.
+    let models: Value = client.get(format!("{base}/models")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(models["data"][0]["keryx"]["price_usd"], "0.05");
+
+    // No payment: 402 with the price on both networks.
+    let unpaid = send(None, None).await.unwrap();
+    assert_eq!(unpaid.status(), StatusCode::PAYMENT_REQUIRED);
+    let required = decode(unpaid.headers()["payment-required"].to_str().unwrap());
+    let accepts = required["accepts"].as_array().unwrap().clone();
+    assert_eq!(required["x402Version"], 2);
+    assert_eq!(accepts.len(), 2);
+    assert!(accepts.iter().all(|a| a["amount"] == "50000" && a["scheme"] == "exact"));
+    assert_eq!(accepts[0]["network"], "eip155:84532");
+    assert_eq!(accepts[1]["extra"]["feePayer"], "2wKupLR9q6wXYppw8Gr2NvWxKBUqm4PPJKkQfoxHDBg4");
+
+    let pay = |accepted: &Value, valid: bool, nonce: u32| {
+        STANDARD.encode(
+            json!({ "x402Version": 2, "accepted": accepted, "payload": { "valid": valid, "nonce": nonce } })
+                .to_string(),
+        )
+    };
+    // Underpaid: refused before the facilitator is asked.
+    let mut cheaper = accepts[0].clone();
+    cheaper["amount"] = "1".into();
+    assert_eq!(send(Some(pay(&cheaper, true, 1)), None).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    // Refused by the facilitator: nothing is run.
+    assert_eq!(send(Some(pay(&accepts[0], false, 2)), None).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(*calls.lock().unwrap(), ["verify"]);
+
+    // Paid: answered, then settled, with the receipt in PAYMENT-RESPONSE.
+    let paid = send(Some(pay(&accepts[1], true, 3)), None).await.unwrap();
+    assert_eq!(paid.status(), StatusCode::OK);
+    let settlement = decode(paid.headers()["payment-response"].to_str().unwrap());
+    assert_eq!(settlement["success"], true);
+    assert_eq!(settlement["network"], "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+    let body: Value = paid.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], TEST_REPLY);
+    assert_eq!(*calls.lock().unwrap(), ["verify", "verify", "settle"]);
+
+    // The same payment again: the same Keryx request, not charged twice.
+    let again = send(Some(pay(&accepts[1], true, 3)), None).await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(*calls.lock().unwrap(), ["verify", "verify", "settle"]);
+    let keys: Vec<String> = seen.lock().unwrap().iter().map(|seen| seen.3.clone()).collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+    assert!(keys[0].starts_with("x402-"));
+
+    // The operator's key still works without paying; a wrong key is refused.
+    assert_eq!(send(None, Some(TEST_KEY)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send(None, Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(calls.lock().unwrap().len(), 3);
     server.abort();
 }

@@ -9,6 +9,7 @@ mod prompt;
 mod tests;
 mod tools;
 mod web;
+mod x402;
 
 pub(crate) use self::{prompt::Augment, web::Source as WebSource};
 
@@ -83,16 +84,33 @@ struct Gateway<B> {
     max_cost: u64,
     web: web::Mode,
     in_flight: Semaphore,
+    /// Set when requests without the API key may be paid with x402.
+    x402: Option<x402::X402>,
+}
+
+/// How a request is paid for.
+enum Access {
+    /// The operator's API key: the gateway's wallet pays.
+    Key,
+    /// No API key: the client pays each request with x402.
+    Pay,
 }
 
 impl<B: Backend> Gateway<B> {
-    fn router(backend: B, api_key: Zeroizing<String>, max_cost: u64, web: web::Mode) -> Router {
+    fn router(
+        backend: B,
+        api_key: Zeroizing<String>,
+        max_cost: u64,
+        web: web::Mode,
+        x402: Option<x402::X402>,
+    ) -> Router {
         let state = Arc::new(Self {
             backend,
             api_key,
             max_cost,
             web,
             in_flight: Semaphore::new(4),
+            x402,
         });
         Router::new()
             .route(
@@ -111,6 +129,43 @@ impl<B: Backend> Gateway<B> {
             })
             .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(state)
+    }
+
+    /// The API key, or with x402 enabled, no key at all. A wrong key is refused either way.
+    fn access(&self, headers: &HeaderMap) -> Result<Access, ApiError> {
+        if self.x402.is_some() && !headers.contains_key(header::AUTHORIZATION) {
+            return Ok(Access::Pay);
+        }
+        self.authenticate(headers).map(|()| Access::Key)
+    }
+
+    /// Verifies an x402 payment for `input` when the request is paid that way, and returns the
+    /// idempotency key of the Keryx request: the payment's own for x402, else the header's.
+    async fn admit(
+        &self,
+        access: &Access,
+        headers: &HeaderMap,
+        input: &RequestInput,
+        path: &str,
+    ) -> Result<(String, Option<x402::Verified>), ApiError> {
+        match (access, &self.x402) {
+            (Access::Pay, Some(x402)) => {
+                let verified = x402.verify(headers, input.tier(), path).await?;
+                Ok((verified.key.clone(), Some(verified)))
+            }
+            _ => Ok((request_key(headers)?, None)),
+        }
+    }
+
+    /// Collects the payment of an answered x402 request and attaches its receipt.
+    async fn collect(&self, verified: Option<x402::Verified>, response: &mut Response) -> Result<(), ApiError> {
+        if let (Some(verified), Some(x402)) = (verified, &self.x402) {
+            let settlement = x402.settle(&verified).await?;
+            if let Some(value) = x402::header(&settlement) {
+                response.headers_mut().insert(x402::RESPONSE_HEADER, value);
+            }
+        }
+        Ok(())
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -134,12 +189,7 @@ impl<B: Backend> Gateway<B> {
     }
 
     /// Prepares or resumes the request of `headers`' Idempotency-Key and waits for its answer.
-    async fn run(
-        &self,
-        headers: &HeaderMap,
-        input: RequestInput,
-    ) -> Result<(Completion, String), ApiError> {
-        let key = request_key(headers)?;
+    async fn run(&self, key: String, input: RequestInput) -> Result<(Completion, String), ApiError> {
         let _permit = self.in_flight.try_acquire().map_err(|_| {
             ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -172,7 +222,7 @@ async fn list_models<B: Backend>(
     State(gateway): State<Arc<Gateway<B>>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    gateway.authenticate(&headers)?;
+    gateway.access(&headers)?;
     let models = gateway.backend.models().await?;
     let data: Vec<_> = models
         .into_iter()
@@ -186,6 +236,7 @@ async fn list_models<B: Backend>(
                 "keryx": {
                     "tier": model.tier, "name": model.name, "model_id": model.model_id,
                     "cost_sompi": model.cost_sompi, "eligible_miners": model.eligible_miners,
+                    "price_usd": gateway.x402.as_ref().and_then(|x402| x402.price_usd(model.tier)),
                 },
             })
         })
@@ -198,7 +249,7 @@ async fn chat_completion<B: Backend>(
     headers: HeaderMap,
     request: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    gateway.authenticate(&headers)?;
+    let access = gateway.access(&headers)?;
     let Json(request) = request.map_err(|rejection| {
         ApiError::new(
             rejection.status(),
@@ -212,7 +263,10 @@ async fn chat_completion<B: Backend>(
         stream,
         tools,
     } = request.into_input(gateway.max_cost, gateway.web)?;
-    let (completion, key) = gateway.run(&headers, input).await?;
+    let (key, verified) = gateway
+        .admit(&access, &headers, &input, "/v1/chat/completions")
+        .await?;
+    let (completion, key) = gateway.run(key, input).await?;
     let created = unix_now();
     let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
     let request_tx = &completion.receipt.request_transaction_id;
@@ -255,7 +309,7 @@ async fn chat_completion<B: Backend>(
         }
         keryx["web_sources"] = json!(sources);
     }
-    let mut response = if stream {
+    let mut response: Response = if stream {
         // Keryx answers in one piece: the stream carries the whole answer in a single chunk.
         let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
             json!({
@@ -290,6 +344,7 @@ async fn chat_completion<B: Backend>(
         }))
         .into_response()
     };
+    gateway.collect(verified, &mut response).await?;
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -303,7 +358,7 @@ async fn decide<B: Backend>(
     headers: HeaderMap,
     request: Result<Json<DecideRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    gateway.authenticate(&headers)?;
+    let access = gateway.access(&headers)?;
     let Json(request) = request.map_err(|rejection| {
         ApiError::new(
             rejection.status(),
@@ -320,7 +375,8 @@ async fn decide<B: Backend>(
             .collect::<Vec<_>>()
     });
     let kind = input.decision.as_ref().map(|decision| decision.kind);
-    let (completion, key) = gateway.run(&headers, input).await?;
+    let (key, verified) = gateway.admit(&access, &headers, &input, "/v1/decide").await?;
+    let (completion, key) = gateway.run(key, input).await?;
     let request_tx = &completion.receipt.request_transaction_id;
     let (selected, options) = completion
         .decision
@@ -339,6 +395,7 @@ async fn decide<B: Backend>(
         "keryx": completion.receipt,
     }))
     .into_response();
+    gateway.collect(verified, &mut response).await?;
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -416,6 +473,9 @@ struct ApiError {
     param: Option<String>,
     transaction_id: Option<String>,
     idempotency_key: Option<String>,
+    /// x402: what a request costs (PAYMENT-REQUIRED), or why a payment failed (PAYMENT-RESPONSE).
+    payment_required: Option<String>,
+    payment_response: Option<String>,
 }
 
 impl ApiError {
@@ -427,6 +487,8 @@ impl ApiError {
             param: None,
             transaction_id: None,
             idempotency_key: None,
+            payment_required: None,
+            payment_response: None,
         }
     }
 
@@ -518,6 +580,14 @@ impl IntoResponse for ApiError {
             self.idempotency_key.as_deref(),
             self.transaction_id.as_deref(),
         );
+        for (name, value) in [
+            (x402::REQUIRED_HEADER, &self.payment_required),
+            (x402::RESPONSE_HEADER, &self.payment_response),
+        ] {
+            if let Some(value) = value.as_deref().and_then(x402::header) {
+                response.headers_mut().insert(name, value);
+            }
+        }
         response
     }
 }
@@ -596,6 +666,15 @@ pub async fn run_gateway() -> anyhow::Result<()> {
         .map(|value| value.parse::<u64>())
         .transpose()
         .context("invalid KERYX_GATEWAY_DAILY_LIMIT_SOMPI")?;
+    let x402 = match env::var("KERYX_GATEWAY_X402_CONFIG") {
+        Ok(path) => {
+            let data_dir = std::path::PathBuf::from(
+                env::var_os("KERYX_AGENT_DATA_DIR").expect("checked above"),
+            );
+            Some(x402::X402::load(&path, data_dir).await?)
+        }
+        Err(_) => None,
+    };
     let backend = NativeBackend::connect(
         config,
         relay,
@@ -611,7 +690,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     );
     axum::serve(
         listener,
-        Gateway::router(backend, api_key, max_cost, web_mode),
+        Gateway::router(backend, api_key, max_cost, web_mode, x402),
     )
     .await?;
     Ok(())
