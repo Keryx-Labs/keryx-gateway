@@ -95,6 +95,33 @@ KERYX_TRUST_CADDY=1 ./bin/linux-amd64/keryx-agent-api
 
 The wallet needs enough spendable KRX to cover the request cost and at least 1 KRX in change. The change returns to the account's wallet. The account holder can look up the deposit address with `keryx_account`. Protect and back up the service data directory so wallets and requests survive restarts and restores. The `wallets` directory contains the private keys. The file `accounts/<name>.json` contains the API key hash and spending limits. Set its `disabled` field to disable the account.
 
+### Deposit accounts: the service never holds the funds
+
+An account can also be paid from a deposit that stays under the user's control. The deposit address is the hash of a script with two branches:
+
+- the **user key** withdraws the whole deposit at any time, to any address;
+- the **service key** can only pay one inference request per transaction: one input, the change back to the same deposit address, the reward to the inference vault, and at most the per-request limit leaving the deposit.
+
+The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The per-request limit is part of the script and cannot be raised later; the daily limit is enforced by the service. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
+
+A user opens the account from a wallet page, which calls `POST /v1/deposits`:
+
+```json
+{
+  "user_pubkey": "<32-byte x-only public key, hex>",
+  "max_request_sompi": 500000000,
+  "max_daily_sompi": 5000000000,
+  "timestamp": 1797000000,
+  "signature": "<schnorr signature, hex>"
+}
+```
+
+The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of the text `KeryxDepositAuthV1|<network>|<user_pubkey>|<max_request_sompi>|<max_daily_sompi>|<timestamp>`. The timestamp must be within ten minutes of the server's time. The reply gives the account name, the API key (shown once), the deposit address and the service key of that deposit; the page should rebuild the script from the two keys and the limit and check that it hashes to the returned address before funding it. Sending a newer signed request for the same key and limit replaces the API key and the daily limit; a signed request is never accepted twice.
+
+A browser page on another origin must be listed in `KERYX_MCP_ORIGINS`. An operator can also create such an account on the server with `keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI`.
+
+What a deposit does not change: the service still reads prompts and answers in clear, a stolen API key or service key can spend the deposit on inference requests within the limits, and every deposit or withdrawal pays the network's minimum transaction fee.
+
 ### Publish the HTTPS endpoint
 
 Configure the domain in the supplied Caddy setup and start Caddy as described in [README.md](README.md#publish-the-service-over-https). Share the public MCP URL, `https://YOUR_DOMAIN/mcp`, with users. For clients that send an `Origin` header, list the permitted origins in `KERYX_MCP_ORIGINS`, separated by commas. Desktop MCP clients typically omit that header.

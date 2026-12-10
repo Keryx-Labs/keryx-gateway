@@ -1,5 +1,6 @@
 mod content_guard;
 mod decision;
+mod deposit;
 mod gateway;
 mod node;
 mod store;
@@ -302,13 +303,53 @@ pub async fn run_agent() -> Result<()> {
         return Ok(());
     }
     let config = Config::load()?;
+    // Stateless: checked before any wallet directory is opened.
+    if args[0] == "deposit-auth" && args.len() == 6 {
+        deposit::verify_auth(
+            &config.network.to_string(),
+            &args[1],
+            args[2].parse().context("invalid cap")?,
+            args[3].parse().context("invalid daily limit")?,
+            args[4].parse().context("invalid timestamp")?,
+            &args[5],
+        )?;
+        println!("{}", json!({"ok": true}));
+        return Ok(());
+    }
     let store = Store::open(&config.data_dir)?;
     match args[0].as_str() {
         "init" if args.len() == 1 => {
             let wallet = store.wallet(config.network, true)?;
             println!(
                 "{}",
-                json!({"network": config.network.to_string(), "funding_address": wallet.address.to_string()})
+                json!({"network": config.network.to_string(), "funding_address": wallet.funding_address().to_string()})
+            );
+        }
+        "deposit-init" if args.len() == 3 => {
+            let terms = deposit::Terms {
+                user_pubkey: args[1].to_ascii_lowercase(),
+                cap_sompi: args[2].parse().context("invalid cap in sompi")?,
+            };
+            // Creates the service key, checks the terms, then binds them to this wallet.
+            let service = store.wallet(config.network, true)?;
+            deposit::Deposit::from_terms(
+                &terms,
+                &keryx_inference::escrow_pubkey_of(&service.key)?,
+                config.network.into(),
+            )?;
+            store.set_deposit_terms(&terms)?;
+            let wallet = store.wallet(config.network, false)?;
+            let deposit = wallet.deposit.as_ref().context("the deposit was not saved")?;
+            println!(
+                "{}",
+                json!({
+                    "network": config.network.to_string(),
+                    "funding_address": deposit.address.to_string(),
+                    "user_pubkey": terms.user_pubkey,
+                    "service_pubkey": hex::encode(keryx_inference::escrow_pubkey_of(&wallet.key)?),
+                    "cap_sompi": terms.cap_sompi,
+                    "script": hex::encode(&deposit.script),
+                })
             );
         }
         "prepare-job" if (2..=3).contains(&args.len()) => {

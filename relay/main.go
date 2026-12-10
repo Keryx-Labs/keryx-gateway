@@ -23,11 +23,17 @@ func main() {
 			return
 		}
 		if os.Args[1] == "--help" || os.Args[1] == "-h" {
-			fmt.Println("Keryx Agent API 0.3.0\nRun without arguments to serve the public API and MCP endpoint.\naccount-create NAME MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates a hosted account.")
+			fmt.Println("Keryx Agent API 0.3.0\nRun without arguments to serve the public API and MCP endpoint.\naccount-create NAME MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates a hosted account.\ndeposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates an account paid from the user's own deposit.")
 			return
 		}
 		if os.Args[1] == "account-create" {
 			if err := createAccount(os.Args[2:]); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if os.Args[1] == "deposit-create" {
+			if err := createDeposit(os.Args[2:]); err != nil {
 				log.Fatal(err)
 			}
 			return

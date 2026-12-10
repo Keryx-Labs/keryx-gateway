@@ -1,6 +1,5 @@
 use crate::{Config, LocalRequest, RequestInput, store::Wallet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use keryx_addresses::Address;
 use keryx_consensus_core::{
     collateral::{
         AI_REQUEST_MAX_TOKENS_CAP, private_cohort_rank, private_cohort_seed, private_target_cohort,
@@ -238,9 +237,9 @@ impl Node {
 
     async fn utxos(&self) -> Result<Vec<RpcUtxosByAddressesEntry>> {
         if let Link::Rpc(rpc) = &self.link {
-            return call(rpc.get_utxos_by_addresses(vec![self.wallet.address.clone()])).await;
+            return call(rpc.get_utxos_by_addresses(vec![self.wallet.funding_address().clone()])).await;
         }
-        let address = self.wallet.address.to_string();
+        let address = self.wallet.funding_address().to_string();
         let list: Vec<ExplorerUtxo> = self
             .get(&format!(
                 "/api/v1/addresses/{address}/utxos?limit={EXPLORER_UTXO_LIMIT}"
@@ -250,7 +249,7 @@ impl Node {
             .filter(|utxo| utxo.address == address)
             .map(|utxo| {
                 Ok(RpcUtxosByAddressesEntry {
-                    address: Some(self.wallet.address.clone()),
+                    address: Some(self.wallet.funding_address().clone()),
                     outpoint: RpcTransactionOutpoint {
                         transaction_id: RpcHash::from_str(&utxo.transaction_id)?,
                         index: utxo.index,
@@ -349,14 +348,7 @@ impl Node {
         };
         let (payload, secret) =
             seal_request(model, input.max_tokens, reward, fee, &prompt, &recipients)?;
-        let tx = sign_request(
-            &self.wallet.address,
-            &self.wallet.key,
-            selected,
-            reward,
-            fee,
-            payload.serialize(),
-        )?;
+        let tx = sign_request(&self.wallet, selected, reward, fee, payload.serialize())?;
         Ok(LocalRequest {
             network: self.network.to_string(),
             transaction_id: tx.id(),
@@ -441,7 +433,12 @@ impl Node {
     ) -> Result<Vec<RpcUtxosByAddressesEntry>> {
         let mut available = self.utxos().await?;
         let params = Params::from(self.network);
-        let script = pay_to_address_script(&self.wallet.address);
+        let script = match &self.wallet.deposit {
+            Some(deposit) => deposit.spk.clone(),
+            None => pay_to_address_script(&self.wallet.address),
+        };
+        // A deposit is spent one output at a time.
+        let max_inputs = if self.wallet.deposit.is_some() { 1 } else { MAX_INPUTS };
         available.retain(|entry| {
             let utxo = &entry.utxo_entry;
             let maturity = if utxo.is_coinbase {
@@ -456,7 +453,7 @@ impl Node {
         available.sort_by_key(|entry| std::cmp::Reverse(entry.utxo_entry.amount));
         let mut total = 0u64;
         let mut selected = Vec::new();
-        for entry in available.into_iter().take(MAX_INPUTS) {
+        for entry in available.into_iter().take(max_inputs) {
             total = total
                 .checked_add(entry.utxo_entry.amount)
                 .context("wallet balance overflow")?;
@@ -548,8 +545,7 @@ fn fit_payload(prompt: Zeroizing<Vec<u8>>, recipients: usize) -> Result<Zeroizin
 }
 
 fn sign_request(
-    address: &Address,
-    wallet_key: &[u8; 32],
+    wallet: &Wallet,
     utxos: Vec<RpcUtxosByAddressesEntry>,
     reward: u64,
     fee: u64,
@@ -564,12 +560,24 @@ fn sign_request(
         .map(|entry| entry.utxo_entry.amount)
         .sum::<u64>();
     let outputs = vec![
-        TransactionOutput::new(total - reward - fee, pay_to_address_script(address)),
+        TransactionOutput::new(
+            total - reward - fee,
+            match &wallet.deposit {
+                Some(deposit) => deposit.spk.clone(),
+                None => pay_to_address_script(&wallet.address),
+            },
+        ),
         TransactionOutput::new(
             reward,
             ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into()),
         ),
     ];
+    if let Some(deposit) = &wallet.deposit {
+        ensure!(
+            reward + fee <= deposit.cap,
+            "the request costs more than the deposit allows per request"
+        );
+    }
     let entries = utxos
         .into_iter()
         .map(|entry| UtxoEntry::from(entry.utxo_entry))
@@ -583,7 +591,10 @@ fn sign_request(
         0,
         payload,
     );
-    let keys = Zeroizing::new([*wallet_key]);
+    if let Some(deposit) = &wallet.deposit {
+        return deposit.sign(tx, entries, &wallet.key, false);
+    }
+    let keys = Zeroizing::new([*wallet.key]);
     let Signed::Fully(mut signed) =
         sign_with_multiple_v2(MutableTransaction::with_entries(tx, entries), &*keys)
     else {
@@ -627,6 +638,7 @@ mod tests {
         AiRequestPayload, AiResponder, AiResponsePayload, escrow_pubkey_of, open_request,
         seal_request_with_rng, seal_response,
     };
+    use keryx_addresses::Address;
     use keryx_rpc_core::{RpcTransactionOutpoint, RpcUtxoEntry};
     use keryx_verifiable_inference::decision::{DecisionAnswer, DecisionRequest, QuestionType};
     use keryx_wrpc_client::prelude::NetworkType;
@@ -675,15 +687,12 @@ mod tests {
             },
             utxo_entry: funding.clone(),
         };
-        let tx = sign_request(
-            &address,
-            &funding_key,
-            vec![entry],
-            reward,
-            fee,
-            payload.serialize(),
-        )
-        .unwrap();
+        let wallet = Wallet {
+            key: Zeroizing::new(funding_key),
+            address: address.clone(),
+            deposit: None,
+        };
+        let tx = sign_request(&wallet, vec![entry], reward, fee, payload.serialize()).unwrap();
         verify(&PopulatedTransaction {
             tx: &tx,
             entries: vec![funding.into()],

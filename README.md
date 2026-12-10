@@ -172,7 +172,7 @@ The examples disable client retries, because a retry without the same `Idempoten
 
 ## Coding assistants (MCP)
 
-`keryx-agent-api` serves an MCP endpoint for Claude Code, Codex, VS Code with Copilot, Cursor, Cline and Gemini CLI. The assistant gets four tools: `keryx_models`, `keryx_account`, `keryx_ask` and `keryx_result`. Each user has an account with its own wallet and spending limits, held by the operator.
+`keryx-agent-api` serves an MCP endpoint for Claude Code, Codex, VS Code with Copilot, Cursor, Cline and Gemini CLI. The assistant gets four tools: `keryx_models`, `keryx_account`, `keryx_ask` and `keryx_result`. Each user has an account with spending limits, paid either from a wallet the operator holds or from a deposit the user keeps control of.
 
 [MCP.md](MCP.md) explains how to connect an assistant and how to run the service. Claude Code has been run against it on mainnet, including a paid request; the other assistants use the same configuration and have not been tested live.
 

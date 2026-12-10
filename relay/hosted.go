@@ -34,6 +34,12 @@ type account struct {
 	MaxRequest     uint64 `json:"max_request_sompi"`
 	MaxDaily       uint64 `json:"max_daily_sompi"`
 	Disabled       bool   `json:"disabled"`
+	// Set for a deposit account: the funds sit at an address only this user key can withdraw
+	// from, and the service key can spend them on inference requests only.
+	UserPubkey string `json:"user_pubkey,omitempty"`
+	// The service key of that deposit, and the time of the last signed request for it.
+	ServicePubkey string `json:"service_pubkey,omitempty"`
+	AuthTime      int64  `json:"auth_time,omitempty"`
 }
 
 type askInput struct {
@@ -99,6 +105,8 @@ type hostedService struct {
 	agent   agentCommands
 	locks   [64]sync.Mutex
 	origins map[string]bool
+	// Serializes the creation and key renewal of deposit accounts.
+	deposits sync.Mutex
 }
 
 type nativeAgent struct {
@@ -174,7 +182,19 @@ func agentBinary() (string, error) {
 	return filepath.Join(filepath.Dir(executable), name), nil
 }
 
+// createDeposit opens an account paid from the user's own deposit: NAME USER_PUBKEY then the limits.
+func createDeposit(args []string) error {
+	if len(args) != 4 || !hashText(args[1]) {
+		return errors.New("usage: keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI")
+	}
+	return createAccountFor([]string{args[0], args[2], args[3]}, args[1])
+}
+
 func createAccount(args []string) error {
+	return createAccountFor(args, "")
+}
+
+func createAccountFor(args []string, userPubkey string) error {
 	if len(args) != 3 || !validAccount(args[0]) {
 		return errors.New("usage: keryx-agent-api account-create NAME MAX_REQUEST_SOMPI MAX_DAILY_SOMPI")
 	}
@@ -208,12 +228,18 @@ func createAccount(args []string) error {
 		return err
 	}
 	agent := nativeAgent{binary: binary, network: network}
-	output, err := agent.run(context.Background(), filepath.Join(root, "wallets", args[0]), []string{"init"}, nil)
+	command := []string{"init"}
+	if userPubkey != "" {
+		// The per-request limit is also the cap written into the deposit script.
+		command = []string{"deposit-init", userPubkey, args[1]}
+	}
+	output, err := agent.run(context.Background(), filepath.Join(root, "wallets", args[0]), command, nil)
 	if err != nil {
 		return err
 	}
 	var initialized struct {
 		Address string `json:"funding_address"`
+		Service string `json:"service_pubkey"`
 	}
 	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" {
 		return errors.New("wallet did not return its funding address")
@@ -224,7 +250,7 @@ func createAccount(args []string) error {
 	}
 	token := "kx_" + args[0] + "_" + hex.EncodeToString(secret)
 	hash := sha256.Sum256([]byte(token))
-	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay}
+	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service}
 	data, err := json.MarshalIndent(account, "", "  ")
 	if err != nil {
 		return err
@@ -239,7 +265,7 @@ func createAccount(args []string) error {
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"account": account.ID, "api_key": token, "funding_address": account.FundingAddress, "network": network})
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"account": account.ID, "api_key": token, "funding_address": account.FundingAddress, "network": network, "wallet_custody": custody(&account)})
 }
 
 func (h *hostedService) authenticate(r *http.Request) (*account, error) {
@@ -509,6 +535,14 @@ func (h *hostedService) result(ctx context.Context, a *account, id string) (any,
 	return result, nil
 }
 
+// custody says who can withdraw the account's funds.
+func custody(a *account) string {
+	if a.UserPubkey != "" {
+		return "user"
+	}
+	return "server"
+}
+
 func (h *hostedService) accountInfo(a *account) (any, error) {
 	var used uint64
 	err := h.server.registry.db.View(func(tx *bolt.Tx) error {
@@ -516,7 +550,12 @@ func (h *hostedService) accountInfo(a *account) (any, error) {
 		used, err = dailyUsage(tx.Bucket(hostedBucket), a, time.Now())
 		return err
 	})
-	return map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_request_sompi": a.MaxRequest, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": "server", "day_timezone": "UTC"}, err
+	info := map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_request_sompi": a.MaxRequest, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": custody(a), "day_timezone": "UTC"}
+	if a.UserPubkey != "" {
+		info["user_pubkey"] = a.UserPubkey
+		info["service_pubkey"] = a.ServicePubkey
+	}
+	return info, err
 }
 
 type internalResponse struct {

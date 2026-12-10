@@ -1,4 +1,8 @@
-use crate::{LocalRequest, node::Outpoints};
+use crate::{
+    LocalRequest,
+    deposit::{Deposit, Terms},
+    node::Outpoints,
+};
 use anyhow::{Context, Result, ensure};
 use keryx_addresses::{Address, Version};
 use keryx_inference::escrow_pubkey_of;
@@ -13,9 +17,21 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+const DEPOSIT_FILE: &str = "deposit.json";
+
 pub(crate) struct Wallet {
     pub key: Zeroizing<[u8; 32]>,
     pub address: Address,
+    /// Set when the wallet key is the service key of a user's deposit: requests are paid from
+    /// the deposit, not from `address`.
+    pub deposit: Option<Deposit>,
+}
+
+impl Wallet {
+    /// Where the funds that pay requests are held.
+    pub(crate) fn funding_address(&self) -> &Address {
+        self.deposit.as_ref().map_or(&self.address, |deposit| &deposit.address)
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -101,7 +117,35 @@ impl Store {
         if stored.is_none() {
             persist(&profile_path, &serde_json::to_vec(&expected)?)?;
         }
-        Ok(Wallet { key, address })
+        let deposit = match File::open(self.root.join(DEPOSIT_FILE)) {
+            Ok(file) => {
+                let terms: Terms = serde_json::from_reader(file)?;
+                Some(Deposit::from_terms(&terms, &escrow_pubkey_of(&key)?, network.into())?)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("load the deposit terms"),
+        };
+        Ok(Wallet {
+            key,
+            address,
+            deposit,
+        })
+    }
+
+    /// Binds this wallet to a user's deposit. The terms never change afterwards.
+    pub(crate) fn set_deposit_terms(&self, terms: &Terms) -> Result<()> {
+        let path = self.root.join(DEPOSIT_FILE);
+        match File::open(&path) {
+            Ok(file) => {
+                let saved: Terms = serde_json::from_reader(file)?;
+                ensure!(saved == *terms, "this wallet already serves another deposit");
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                persist(&path, &serde_json::to_vec(terms)?)
+            }
+            Err(error) => Err(error).context("load the deposit terms"),
+        }
     }
 
     pub(crate) fn save(&self, request: &LocalRequest) -> Result<()> {
