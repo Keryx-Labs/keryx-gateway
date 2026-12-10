@@ -16,6 +16,14 @@ The Rust gateway serves H18 chat models through the OpenAI Chat Completions form
 | `relay/` | Server source and OpenAPI specification |
 | `Caddyfile` | HTTPS reverse proxy configuration |
 
+## Download
+
+Each [release](https://github.com/Keryx-Labs/keryx-gateway/releases) carries a package for Linux x86-64, Windows x64, macOS Apple silicon and macOS Intel. A package holds `keryx-gateway`, `keryx-agent`, `keryx-agent-api`, this README, `MCP.md`, the Caddyfile, the client configs and `SHA256SUMS`. Check the binaries against `SHA256SUMS` before the first run.
+
+The macOS binaries are not signed. After unpacking, clear the quarantine flag with `xattr -dr com.apple.quarantine .` from the package folder.
+
+The commands in this README use the `bin/<platform>/` paths of a source build; with a package, run the same binaries from the package folder.
+
 ## Build from source
 
 Install Go 1.26 or later, Rust 1.96 or later, and a C compiler. On Windows x64, install the Visual Studio C++ Build Tools for the MSVC linker. Run these commands in PowerShell from the repository root.

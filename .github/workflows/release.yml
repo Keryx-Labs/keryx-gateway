@@ -1,0 +1,214 @@
+name: release
+
+# Builds the gateway for Linux, Windows and macOS and attaches the packages to a draft GitHub
+# Release:
+#   keryx-gateway-<tag>-linux-amd64.tar.gz
+#   keryx-gateway-<tag>-win64-amd64.zip
+#   keryx-gateway-<tag>-macos-arm64.tar.gz
+#   keryx-gateway-<tag>-macos-amd64.tar.gz
+# Each package holds keryx-gateway, keryx-agent, keryx-agent-api, the README, MCP.md, the
+# Caddyfile, the client configs, the licence notices and SHA256SUMS. Trigger by pushing a version
+# tag (`git tag v0.3.0 && git push origin v0.3.0`), or run manually from the Actions tab (a
+# `v0.0.0-dev-<run>` draft is created; delete it after).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.26.11"
+  RUST_VERSION: "1.96.1"
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.mk.outputs.release_tag }}
+    steps:
+      - name: Create the draft release
+        id: mk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then tag="${GITHUB_REF#refs/tags/}"; else tag="v0.0.0-dev-${GITHUB_RUN_NUMBER}"; fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "Keryx Gateway $tag" --notes "Keryx Gateway for Linux, Windows and macOS."
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: create-release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relay/go.sum
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+
+      - name: Test
+        run: |
+          (cd relay && go test ./...)
+          cargo test --locked --release --manifest-path agent/Cargo.toml
+
+      - name: Build
+        run: sh ./build-linux.sh
+
+      - name: Package
+        env:
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: |
+          name="keryx-gateway-${TAG}-linux-amd64"
+          mkdir -p "dist/$name"
+          cp bin/linux-amd64/keryx-gateway bin/linux-amd64/keryx-agent bin/linux-amd64/keryx-agent-api "dist/$name/"
+          cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
+          (cd "dist/$name" && sha256sum keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: gh release upload "$TAG" "dist/keryx-gateway-${TAG}-linux-amd64.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-windows:
+    needs: create-release
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relay/go.sum
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+
+      - name: Test
+        run: |
+          Push-Location relay
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go tests failed' }
+          Pop-Location
+          cargo test --locked --release --manifest-path agent/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
+
+      - name: Build
+        run: |
+          New-Item -ItemType Directory -Force -Path bin/windows-amd64 | Out-Null
+          Push-Location relay
+          go build -mod=readonly -trimpath -ldflags='-s -w' -o ../bin/windows-amd64/keryx-agent-api.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'Go build failed' }
+          Pop-Location
+          cargo build --locked --release --manifest-path agent/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
+          Copy-Item agent/target/release/keryx-agent.exe, agent/target/release/keryx-gateway.exe -Destination bin/windows-amd64/
+
+      - name: Package
+        env:
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: |
+          $name = "keryx-gateway-$env:TAG-win64-amd64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          $bins = 'keryx-gateway.exe', 'keryx-agent.exe', 'keryx-agent-api.exe'
+          foreach ($b in $bins) { Copy-Item "bin/windows-amd64/$b" -Destination "dist/$name/" }
+          Copy-Item README.md, MCP.md, LICENSE, Caddyfile -Destination "dist/$name/"
+          Copy-Item configs, notices -Destination "dist/$name/" -Recurse
+          $sums = foreach ($b in $bins) { "{0}  {1}" -f (Get-FileHash "dist/$name/$b" -Algorithm SHA256).Hash.ToLower(), $b }
+          Set-Content -Path "dist/$name/SHA256SUMS" -Value $sums
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: gh release upload "$env:TAG" "dist/keryx-gateway-$env:TAG-win64-amd64.zip" --repo "$env:GITHUB_REPOSITORY" --clobber
+
+  build-macos:
+    needs: create-release
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            goarch: arm64
+          - arch: amd64
+            rust_target: x86_64-apple-darwin
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relay/go.sum
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: ${{ matrix.rust_target }}
+
+      # The runner is arm64: tests run natively there, the amd64 package is cross-compiled.
+      - name: Test
+        if: matrix.arch == 'arm64'
+        run: |
+          (cd relay && go test ./...)
+          cargo test --locked --release --manifest-path agent/Cargo.toml
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GOOS: darwin
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p "bin/macos-${{ matrix.arch }}"
+          (cd relay && go build -mod=readonly -trimpath -ldflags='-s -w' -o "../bin/macos-${{ matrix.arch }}/keryx-agent-api" .)
+          cargo build --locked --release --manifest-path agent/Cargo.toml --target ${{ matrix.rust_target }}
+          cp "agent/target/${{ matrix.rust_target }}/release/keryx-agent" "agent/target/${{ matrix.rust_target }}/release/keryx-gateway" "bin/macos-${{ matrix.arch }}/"
+          chmod 755 bin/macos-${{ matrix.arch }}/*
+
+      - name: Package
+        env:
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: |
+          name="keryx-gateway-${TAG}-macos-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp bin/macos-${{ matrix.arch }}/keryx-gateway bin/macos-${{ matrix.arch }}/keryx-agent bin/macos-${{ matrix.arch }}/keryx-agent-api "dist/$name/"
+          cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
+          (cd "dist/$name" && shasum -a 256 keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.release_tag }}
+        run: gh release upload "$TAG" "dist/keryx-gateway-${TAG}-macos-${{ matrix.arch }}.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
