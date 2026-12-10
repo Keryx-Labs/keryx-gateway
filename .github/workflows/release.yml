@@ -146,19 +146,10 @@ jobs:
           TAG: ${{ needs.create-release.outputs.release_tag }}
         run: gh release upload "$env:TAG" "dist/keryx-gateway-$env:TAG-win64-amd64.zip" --repo "$env:GITHUB_REPOSITORY" --clobber
 
+  # One job for both macOS packages: a single macOS runner has to be available, not two.
   build-macos:
     needs: create-release
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            goarch: arm64
-          - arch: amd64
-            rust_target: x86_64-apple-darwin
-            goarch: amd64
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -170,45 +161,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: agent
-          key: ${{ matrix.rust_target }}
 
-      # The runner is arm64: tests run natively there, the amd64 package is cross-compiled.
+      # The runner is Intel: tests run natively, the arm64 package is cross-compiled.
       - name: Test
-        if: matrix.arch == 'arm64'
         run: |
           (cd relay && go test ./...)
           cargo test --locked --release --manifest-path agent/Cargo.toml
 
-      - name: Build
-        env:
-          GOARCH: ${{ matrix.goarch }}
-          GOOS: darwin
-          CGO_ENABLED: "0"
-        run: |
-          mkdir -p "bin/macos-${{ matrix.arch }}"
-          (cd relay && go build -mod=readonly -trimpath -ldflags='-s -w' -o "../bin/macos-${{ matrix.arch }}/keryx-agent-api" .)
-          cargo build --locked --release --manifest-path agent/Cargo.toml --target ${{ matrix.rust_target }}
-          cp "agent/target/${{ matrix.rust_target }}/release/keryx-agent" "agent/target/${{ matrix.rust_target }}/release/keryx-gateway" "bin/macos-${{ matrix.arch }}/"
-          chmod 755 bin/macos-${{ matrix.arch }}/*
-
-      - name: Package
+      - name: Build and package
         env:
           TAG: ${{ needs.create-release.outputs.release_tag }}
+          CGO_ENABLED: "0"
         run: |
-          name="keryx-gateway-${TAG}-macos-${{ matrix.arch }}"
-          mkdir -p "dist/$name"
-          cp bin/macos-${{ matrix.arch }}/keryx-gateway bin/macos-${{ matrix.arch }}/keryx-agent bin/macos-${{ matrix.arch }}/keryx-agent-api "dist/$name/"
-          cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
-          (cd "dist/$name" && shasum -a 256 keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          for pair in arm64:aarch64-apple-darwin amd64:x86_64-apple-darwin; do
+            arch="${pair%%:*}"; target="${pair##*:}"
+            name="keryx-gateway-${TAG}-macos-${arch}"
+            mkdir -p "dist/$name"
+            (cd relay && GOOS=darwin GOARCH="$arch" go build -mod=readonly -trimpath -ldflags='-s -w' -o "../dist/$name/keryx-agent-api" .)
+            cargo build --locked --release --manifest-path agent/Cargo.toml --target "$target"
+            cp "agent/target/$target/release/keryx-agent" "agent/target/$target/release/keryx-gateway" "dist/$name/"
+            chmod 755 "dist/$name/keryx-agent-api" "dist/$name/keryx-agent" "dist/$name/keryx-gateway"
+            cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
+            (cd "dist/$name" && shasum -a 256 keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          done
 
       - name: Upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.create-release.outputs.release_tag }}
-        run: gh release upload "$TAG" "dist/keryx-gateway-${TAG}-macos-${{ matrix.arch }}.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload "$TAG" dist/keryx-gateway-${TAG}-macos-arm64.tar.gz dist/keryx-gateway-${TAG}-macos-amd64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
