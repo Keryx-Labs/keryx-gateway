@@ -1,8 +1,8 @@
 use crate::{
     AnswerContent, Config, LocalRequest, RelayStatus, RequestInput, answer_content, decrypt,
-    node::{Node, request_model},
+    node::{Broadcast, Node, request_model},
     relay_body, relay_client, response_status,
-    store::Store,
+    store::{self, Store},
 };
 use axum::http::StatusCode;
 use keryx_consensus_core::{
@@ -145,12 +145,38 @@ impl NativeBackend {
     }
 
     fn record_spending(&self, cost: u64) -> anyhow::Result<()> {
-        let spending = Spending {
-            day: today(),
-            sompi: self.spent_today().saturating_add(cost),
-        };
-        fs::write(self.spending_path(), serde_json::to_vec(&spending)?)?;
+        self.write_spending(self.spent_today().saturating_add(cost))
+    }
+
+    fn write_spending(&self, sompi: u64) -> anyhow::Result<()> {
+        let spending = Spending { day: today(), sompi };
+        // Replaced in one step: a crash never leaves a half-written counter.
+        store::replace(&self.spending_path(), &serde_json::to_vec(&spending)?)
+    }
+
+    /// Sets a refused request aside: its inputs and its key are free again. Its cost stays
+    /// counted for the day, since the refusal is only the word of the node or API that gave it.
+    /// Done at once, with no lock to wait for, so a dropped call cannot leave it half done.
+    fn set_aside(&self, request: &LocalRequest) -> Result<(), ApiError> {
+        self.store
+            .set_aside(&request.transaction_id.to_string())
+            .map_err(|_| ApiError::internal())?;
+        let _ = fs::remove_file(self.cursor_path(request));
         Ok(())
+    }
+
+    /// Broadcasts the request. A new request the network refuses is set aside; an unsettled
+    /// outcome is left to the wait for an answer, and to a retry with the same key.
+    async fn broadcast(&self, request: &LocalRequest, fresh: bool) -> Result<(), ApiError> {
+        match self.node.submit(&request.transaction).await {
+            // Kept with its key: a retry sends the same transaction again, at no new cost.
+            Broadcast::Paused => Err(refusal(true)),
+            Broadcast::Rejected if fresh => {
+                self.set_aside(request)?;
+                Err(refusal(false))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The saved request for this key, or a newly signed one. The flag is true for a new request.
@@ -240,6 +266,8 @@ impl NativeBackend {
             .store
             .reserved(&self.network)
             .map_err(|_| ApiError::internal())?;
+        store::prune(&self.data_dir.join("gateway-answers"), store::RETENTION);
+        store::prune(&self.data_dir.join("gateway-cursors"), store::RETENTION);
         let web_sources =
             super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await?;
         let mut request = self.node.prepare(&input, Some(model_id), &reserved).await.map_err(|_| {
@@ -256,10 +284,11 @@ impl NativeBackend {
                 .and_then(|()| fs::write(&path, sink.to_string()))
                 .map_err(|_| ApiError::internal())?;
         }
+        // Counted before it is saved: a failure between the two can only count too much.
+        self.record_spending(request.cost_sompi)
+            .map_err(|_| ApiError::internal())?;
         self.store
             .save(&request)
-            .map_err(|_| ApiError::internal())?;
-        self.record_spending(request.cost_sompi)
             .map_err(|_| ApiError::internal())?;
         Ok((request, true))
     }
@@ -268,6 +297,8 @@ impl NativeBackend {
         &self,
         relay: &str,
         request: &LocalRequest,
+        fresh: bool,
+        options: Option<usize>,
     ) -> Result<Completion, ApiError> {
         let id = request.transaction_id.to_string();
         let submission = format!("{relay}/v1/requests");
@@ -278,10 +309,17 @@ impl NativeBackend {
             .json(&request.public())
             .send()
             .await;
-        let mut status = relay_status(receipt, request, true).await?;
+        let mut status = match relay_status(receipt, request, true).await {
+            Err(error) if fresh && error.code == "keryx_submission_rejected" => {
+                self.set_aside(request)?;
+                return Err(refusal(false));
+            }
+            other => other?,
+        };
         loop {
             if let Some(status) = status
-                && let Some(answer) = decrypt(request, &status).map_err(|_| invalid_reply())?
+                && let Some(answer) = decrypt(request, &status, |content| usable(content, options))
+                    .map_err(|_| invalid_reply())?
             {
                 return completion(
                     request,
@@ -300,14 +338,9 @@ impl NativeBackend {
         &self,
         request: &LocalRequest,
         fresh: bool,
+        options: Option<usize>,
     ) -> Result<Completion, ApiError> {
-        if self.node.submit(&request.transaction).await.is_err() && fresh {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "keryx_submission_rejected",
-                "The Keryx node rejected the signed transaction.",
-            ));
-        }
+        self.broadcast(request, fresh).await?;
         let secret =
             PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
         let request_id = request.transaction_id.as_bytes();
@@ -349,7 +382,9 @@ impl NativeBackend {
                     else {
                         continue;
                     };
-                    let Some(content) = answer_content(decision, &plain) else {
+                    let Some(content) =
+                        answer_content(decision, &plain).filter(|content| usable(content, options))
+                    else {
                         continue;
                     };
                     return completion(
@@ -374,14 +409,9 @@ impl NativeBackend {
         &self,
         request: &LocalRequest,
         fresh: bool,
+        options: Option<usize>,
     ) -> Result<Completion, ApiError> {
-        if self.node.submit(&request.transaction).await.is_err() && fresh {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "keryx_submission_rejected",
-                "The Keryx explorer API rejected the signed transaction.",
-            ));
-        }
+        self.broadcast(request, fresh).await?;
         let secret =
             PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
         let request_id = request.transaction_id.as_bytes();
@@ -398,7 +428,9 @@ impl NativeBackend {
                 else {
                     continue;
                 };
-                if let Some(content) = answer_content(decision, &plain) {
+                if let Some(content) =
+                    answer_content(decision, &plain).filter(|content| usable(content, options))
+                {
                     return completion(request, content, None, sealed.block_hash);
                 }
             }
@@ -504,6 +536,8 @@ impl Backend for NativeBackend {
         input: RequestInput,
         idempotency_key: &str,
     ) -> Result<Completion, ApiError> {
+        // Number of options a decision must score: an answer of another shape is not this one's.
+        let options = input.decision.as_ref().map(|decision| decision.options.len());
         let (request, fresh) = self.signed_request(input, idempotency_key).await?;
         let id = request.transaction_id.to_string();
         let saved = self.answer_path(&request);
@@ -515,9 +549,11 @@ impl Backend for NativeBackend {
         }
         let answer = async {
             match &self.relay {
-                Some(relay) => self.wait_for_answer(relay, &request).await,
-                None if self.node.is_explorer() => self.wait_on_explorer(&request, fresh).await,
-                None => self.wait_on_node(&request, fresh).await,
+                Some(relay) => self.wait_for_answer(relay, &request, fresh, options).await,
+                None if self.node.is_explorer() => {
+                    self.wait_on_explorer(&request, fresh, options).await
+                }
+                None => self.wait_on_node(&request, fresh, options).await,
             }
         };
         let result = timeout(self.wait, answer).await.unwrap_or_else(|_| {
@@ -541,6 +577,34 @@ impl Backend for NativeBackend {
         }
         result.map_err(|error| error.for_transaction(&id))
     }
+}
+
+/// Whether an opened answer can be returned: a decision must score each option once. An answer
+/// that fails this is skipped, so another miner's answer can still be used. Empty chat text is a
+/// possible model output and is returned as it is.
+fn usable(content: &AnswerContent, options: Option<usize>) -> bool {
+    match content {
+        AnswerContent::Chat { .. } => true,
+        AnswerContent::Decision { decision } => {
+            options.is_none_or(|count| decision.scores.len() == count)
+        }
+    }
+}
+
+/// The error for a new request that was not sent: paused for now, or refused as signed.
+fn refusal(paused: bool) -> ApiError {
+    if paused {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "keryx_requests_paused",
+            "Keryx is not taking requests for now. Nothing was sent; retry later with the same Idempotency-Key.",
+        );
+    }
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "keryx_submission_rejected",
+        "Keryx rejected the signed transaction. It was set aside; its cost stays counted today.",
+    )
 }
 
 fn completion(

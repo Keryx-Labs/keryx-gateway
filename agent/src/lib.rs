@@ -198,7 +198,12 @@ fn answer_content(decision: bool, body: &[u8]) -> Option<AnswerContent> {
     })
 }
 
-fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer>> {
+/// The first answer that opens with this request's secret and that `accept` keeps.
+fn decrypt(
+    request: &LocalRequest,
+    status: &RelayStatus,
+    accept: impl Fn(&AnswerContent) -> bool,
+) -> Result<Option<Answer>> {
     let secret = PrivateRequestSecret::from_hex(&request.secret)?;
     let decision = is_decision_model(&request.model_id()?);
     for answer in &status.answers {
@@ -208,7 +213,7 @@ fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer
             &answer.escrow_key.as_bytes(),
             &answer.encrypted_body,
         ) {
-            let Some(content) = answer_content(decision, &body) else {
+            let Some(content) = answer_content(decision, &body).filter(&accept) else {
                 continue;
             };
             return Ok(Some(Answer {
@@ -419,7 +424,7 @@ pub async fn run_agent() -> Result<()> {
             );
             println!(
                 "{}",
-                json!({"transaction_id": status.transaction_id.to_string(), "state": status.state, "answer": decrypt(&request, &status)?})
+                json!({"transaction_id": status.transaction_id.to_string(), "state": status.state, "answer": decrypt(&request, &status, |_| true)?})
             );
         }
         command @ ("prepare" | "prepare-decision")
@@ -484,7 +489,7 @@ pub async fn run_agent() -> Result<()> {
                     .await?
             };
             let status = response_status(reply, &request).await?;
-            let answer = decrypt(&request, &status)?;
+            let answer = decrypt(&request, &status, |_| true)?;
             println!(
                 "{}",
                 json!({

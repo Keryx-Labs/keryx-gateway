@@ -104,7 +104,7 @@ An account can also be paid from a deposit that stays under the user's control. 
 
 The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The per-request limit is part of the script and cannot be raised later; the daily limit is enforced by the service. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
 
-A user opens the account from a wallet page, which calls `POST /v1/deposits`:
+A user opens the account from a wallet page, which calls `POST /v1/deposits`. The route is off unless the operator starts the server with `KERYX_DEPOSIT_SIGNUP=1`: it lets anyone create accounts, and the server is not yet hardened for that on the open internet.
 
 ```json
 {
@@ -120,7 +120,7 @@ The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of
 
 A browser page on another origin must be listed in `KERYX_MCP_ORIGINS`. An operator can also create such an account on the server with `keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI`.
 
-What a deposit does not change: the service still reads prompts and answers in clear, a stolen API key or service key can spend the deposit on inference requests within the limits, and every deposit or withdrawal pays the network's minimum transaction fee.
+What a deposit does not change: the service still reads prompts and answers in clear, and every deposit or withdrawal pays the network's minimum transaction fee. A stolen API key can spend the deposit on inference requests within the per-request and daily limits. A stolen service key is bound only by the script: one request per transaction, each within the per-request limit, with no limit on how many. Set the per-request limit to the price of the largest model you use.
 
 ### Publish the HTTPS endpoint
 
@@ -136,7 +136,7 @@ The same account can call the HTTP API with `Authorization: Bearer YOUR_API_KEY`
 | `POST /v1/agent/requests` | Submit the same fields as `keryx_ask` |
 | `GET /v1/agent/requests/{request_id}` | Get the result for a request owned by the account |
 
-The server stores up to 4,096 hosted request records to preserve retry IDs. It rejects new requests once that capacity is reached. The native relay tracks accepted requests for 48 hours.
+The server keeps a hosted request for 48 hours, and at most 4,096 of them at once across all accounts; it rejects new requests while that capacity is reached. After 48 hours a request's retry ID and its answer may no longer be available. The native relay tracks accepted requests for 48 hours.
 
 ## Client references
 

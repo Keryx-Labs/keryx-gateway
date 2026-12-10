@@ -334,9 +334,15 @@ impl Node {
             .into_iter()
             .map(|hash| hash.as_bytes())
             .collect::<Vec<_>>();
+        // The network only admits a request sealed to the whole cohort, and nothing can be sealed
+        // to a key that is not a curve point: stop here, before anything is signed or counted.
+        ensure!(
+            recipients.iter().all(usable_key),
+            "a miner of this model announces a key no request can be sealed to"
+        );
         let mut extra = escrow_keys(&recent, input.tier, &model)
             .into_iter()
-            .filter(|key| !recipients.contains(key))
+            .filter(|key| !recipients.contains(key) && usable_key(key))
             .collect::<Vec<_>>();
         extra.sort_by_cached_key(|key| (private_cohort_rank(&seed, key), *key));
         extra.truncate(MAX_PRIVATE_RECIPIENTS.saturating_sub(recipients.len()));
@@ -382,11 +388,15 @@ impl Node {
         Ok(call(self.rpc()?.get_sink()).await?.sink)
     }
 
-    /// Broadcasts a signed transaction.
-    pub(crate) async fn submit(&self, transaction: &RpcTransaction) -> Result<()> {
+    /// Broadcasts a signed transaction and says what is known of its fate.
+    pub(crate) async fn submit(&self, transaction: &RpcTransaction) -> Broadcast {
         let Link::Explorer { client, base } = &self.link else {
-            call(self.rpc()?.submit_transaction(transaction.clone(), false)).await?;
-            return Ok(());
+            let Ok(rpc) = self.rpc() else { return Broadcast::Unknown };
+            return match timeout(RPC_TIMEOUT, rpc.submit_transaction(transaction.clone(), false)).await {
+                Ok(Ok(_)) => Broadcast::Sent,
+                Ok(Err(error)) => Broadcast::from_refusal(&error.to_string()),
+                Err(_) => Broadcast::Unknown,
+            };
         };
         let body = serde_json::json!({
             "version": transaction.version,
@@ -407,17 +417,22 @@ impl Node {
             "gas": transaction.gas,
             "payload": hex::encode(&transaction.payload),
         });
-        let response = client
+        let Ok(response) = client
             .post(format!("{base}/api/v1/broadcast"))
             .json(&body)
             .send()
-            .await?;
-        ensure!(
-            response.status().is_success(),
-            "explorer API refused the transaction: HTTP {}",
-            response.status()
-        );
-        Ok(())
+            .await
+        else {
+            return Broadcast::Unknown;
+        };
+        if response.status().is_success() {
+            return Broadcast::Sent;
+        }
+        // The API relays the node's own words; anything else leaves the outcome open.
+        match crate::relay_body(response).await {
+            Ok(bytes) => Broadcast::from_refusal(&String::from_utf8_lossy(&bytes)),
+            Err(_) => Broadcast::Unknown,
+        }
     }
 
     /// Blocks with their transactions from `low` onward, in DAG order.
@@ -464,6 +479,39 @@ impl Node {
         }
         bail!("wallet needs {required} spendable sompi, including change")
     }
+}
+
+/// What is known after trying to broadcast a transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Broadcast {
+    /// The network has it.
+    Sent,
+    /// The network refused it: it will never be accepted as signed.
+    Rejected,
+    /// Requests are paused; this one was not sent.
+    Paused,
+    /// No answer, or one that does not settle it: the transaction may or may not be on its way.
+    Unknown,
+}
+
+impl Broadcast {
+    /// Reads a refusal message from the node, directly or through the explorer API.
+    pub(crate) fn from_refusal(message: &str) -> Self {
+        if message.contains("is already in the mempool") || message.contains("was already accepted") {
+            Self::Sent
+        } else if message.contains("Nothing has been sent") {
+            Self::Paused
+        } else if message.contains("Rejected transaction") {
+            Self::Rejected
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Whether a provider's announced key is a point a request can be sealed to.
+fn usable_key(key: &[u8; 32]) -> bool {
+    secp256k1::XOnlyPublicKey::from_slice(key).is_ok()
 }
 
 pub(crate) fn request_model(
@@ -627,6 +675,40 @@ async fn call<T>(future: impl Future<Output = RpcResult<T>>) -> Result<T> {
 }
 
 #[cfg(test)]
+mod broadcast_tests {
+    use super::Broadcast;
+
+    #[test]
+    fn refusals_are_read_from_the_node_s_own_words() {
+        let read = Broadcast::from_refusal;
+        // Already known to the network: the request is on its way.
+        assert_eq!(read("Rejected transaction ab: transaction ab is already in the mempool"), Broadcast::Sent);
+        assert_eq!(
+            read("Node rejected transaction: Rejected transaction ab: transaction ab was already accepted by the consensus"),
+            Broadcast::Sent
+        );
+        // Refused as signed. An input spent by another transaction is a refusal, not a duplicate.
+        assert_eq!(
+            read("Rejected transaction ab: output (cd, 0) already spent by transaction ef in the mempool"),
+            Broadcast::Rejected
+        );
+        assert_eq!(
+            read("Rejected transaction ab: the private AiRequest is not sealed to 1 of the 3 escrow keys of its tier cohort"),
+            Broadcast::Rejected
+        );
+        // Paused by the API.
+        assert_eq!(
+            read("Inference requests are paused around the network upgrade. Nothing has been sent."),
+            Broadcast::Paused
+        );
+        // Anything else settles nothing.
+        for unsettled in ["", "Chain height unavailable", "<html>502 Bad Gateway</html>", "timeout"] {
+            assert_eq!(read(unsettled), Broadcast::Unknown);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{RelayStatus, decrypt};
@@ -752,7 +834,7 @@ mod tests {
             });
             std::fs::write(path, serde_json::to_vec_pretty(&vector).unwrap()).unwrap();
         }
-        serde_json::to_value(decrypt(&request, &status).unwrap().unwrap()).unwrap()
+        serde_json::to_value(decrypt(&request, &status, |_| true).unwrap().unwrap()).unwrap()
     }
 
     #[test]

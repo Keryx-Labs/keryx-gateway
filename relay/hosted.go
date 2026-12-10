@@ -24,6 +24,10 @@ import (
 )
 
 var hostedBucket = []byte("hosted-tasks-v1")
+
+// hostedRetention is how long a hosted request stays in the registry, like its signed transaction.
+const hostedRetention = 48 * time.Hour
+
 var errUnknownRequest = errors.New("unknown request ID")
 
 type account struct {
@@ -107,6 +111,8 @@ type hostedService struct {
 	origins map[string]bool
 	// Serializes the creation and key renewal of deposit accounts.
 	deposits sync.Mutex
+	// Whether anyone may open a deposit account online (KERYX_DEPOSIT_SIGNUP=1).
+	signup bool
 }
 
 type nativeAgent struct {
@@ -164,7 +170,7 @@ func newHosted(s *server, root, binary string) (*hostedService, error) {
 			origins[origin] = true
 		}
 	}
-	return &hostedService{server: s, root: abs, agent: nativeAgent{binary: binary, network: s.network}, origins: origins}, nil
+	return &hostedService{server: s, root: abs, agent: nativeAgent{binary: binary, network: s.network}, origins: origins, signup: env("KERYX_DEPOSIT_SIGNUP", "0") == "1"}, nil
 }
 
 func agentBinary() (string, error) {
@@ -308,7 +314,28 @@ func (h *hostedService) reserve(a *account, entry *hostedTask) error {
 		if bucket.Get(key) != nil {
 			return errors.New("request_key already reserved; retry with the same arguments")
 		}
-		if bucket.Stats().KeyN >= 4096 {
+		// Records past their retention make room: the registry only has to remember the
+		// requests whose answer can still be read.
+		expired := time.Now().Add(-hostedRetention)
+		var stale [][]byte
+		kept := 0
+		if err := bucket.ForEach(func(k, v []byte) error {
+			var task hostedTask
+			if json.Unmarshal(v, &task) == nil && task.Created.Before(expired) {
+				stale = append(stale, append([]byte(nil), k...))
+			} else {
+				kept++
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range stale {
+			if err := bucket.Delete(k); err != nil {
+				return err
+			}
+		}
+		if kept >= 4096 {
 			return errors.New("hosted request registry is full")
 		}
 		used, err := dailyUsage(bucket, a, entry.Created)

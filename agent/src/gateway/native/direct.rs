@@ -36,6 +36,18 @@ struct Chain {
     utxos: Vec<RpcUtxosByAddressesEntry>,
     blocks: Mutex<Vec<(RpcHash, RpcBlock)>>,
     submitted: Mutex<Vec<String>>,
+    /// Faults the explorer mock injects.
+    faults: Faults,
+}
+
+#[derive(Default)]
+struct Faults {
+    /// Broadcasts still to refuse, as the node would.
+    refusals: Mutex<u32>,
+    /// A miner of each tier announces a key that is not a curve point.
+    unusable_key: bool,
+    /// A decision is first answered with one score too many.
+    misshapen_decision: bool,
 }
 
 fn block(hash: RpcHash, transactions: Vec<RpcTransaction>) -> RpcBlock {
@@ -79,46 +91,55 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
     }
     let payload = AiRequestPayload::deserialize(&tx.payload).unwrap();
     let opened = open_request(&payload, &MINER_KEY).unwrap();
-    let body = if is_decision_model(&payload.model_id) {
+    let mut bodies = Vec::new();
+    if is_decision_model(&payload.model_id) {
         assert_eq!(payload.max_tokens, 0);
         let request = DecisionRequest::decode(&opened.prompt).unwrap();
         let n = request.options.len();
-        DecisionAnswer {
-            positions: (1..=n as u32).collect(),
-            scores: (0..n).map(|i| i as f32).collect(),
+        let scored = |n: usize| {
+            DecisionAnswer {
+                positions: (1..=n as u32).collect(),
+                scores: (0..n).map(|i| i as f32).collect(),
+            }
+            .encode()
+        };
+        if chain.faults.misshapen_decision {
+            bodies.push(scored(n + 1));
         }
-        .encode()
+        bodies.push(scored(n));
     } else {
         assert_eq!(opened.prompt, PROMPT.as_bytes());
-        ANSWER.as_bytes().to_vec()
-    };
-    let body = keryx_verifiable_inference::answer::encode(&body, &[11, 12, 13]);
-    let sealed = seal_response(&opened.response_key, &id.as_bytes(), &body);
-    let responder = AiResponder {
-        escrow_pubkey: escrow_pubkey_of(&MINER_KEY).unwrap(),
-        signature: [0; 64],
-    };
-    let response = AiResponsePayload::new_v2(id.as_bytes(), 0, [0; 34], 1, responder)
-        .with_private_body(sealed);
-    let response = Transaction::new(
-        TX_VERSION,
-        vec![],
-        vec![],
-        0,
-        SUBNETWORK_ID_AI_RESPONSE,
-        0,
-        response.serialize(),
-    );
-    let hash = RpcHash::from_bytes([blocks.len() as u8 + 1; 32]);
-    let mut rpc_tx = RpcTransaction::from(&response);
-    rpc_tx.verbose_data = Some(RpcTransactionVerboseData {
-        transaction_id: response.id(),
-        hash: response.id(),
-        compute_mass: 0,
-        block_hash: hash,
-        block_time: 0,
-    });
-    blocks.push((hash, block(hash, vec![rpc_tx])));
+        bodies.push(ANSWER.as_bytes().to_vec());
+    }
+    for body in bodies {
+        let body = keryx_verifiable_inference::answer::encode(&body, &[11, 12, 13]);
+        let sealed = seal_response(&opened.response_key, &id.as_bytes(), &body);
+        let responder = AiResponder {
+            escrow_pubkey: escrow_pubkey_of(&MINER_KEY).unwrap(),
+            signature: [0; 64],
+        };
+        let response = AiResponsePayload::new_v2(id.as_bytes(), 0, [0; 34], 1, responder)
+            .with_private_body(sealed);
+        let response = Transaction::new(
+            TX_VERSION,
+            vec![],
+            vec![],
+            0,
+            SUBNETWORK_ID_AI_RESPONSE,
+            0,
+            response.serialize(),
+        );
+        let hash = RpcHash::from_bytes([blocks.len() as u8 + 1; 32]);
+        let mut rpc_tx = RpcTransaction::from(&response);
+        rpc_tx.verbose_data = Some(RpcTransactionVerboseData {
+            transaction_id: response.id(),
+            hash: response.id(),
+            compute_mass: 0,
+            block_hash: hash,
+            block_time: 0,
+        });
+        blocks.push((hash, block(hash, vec![rpc_tx])));
+    }
     id.to_string()
 }
 
@@ -235,6 +256,7 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
         utxos,
         blocks: Mutex::new(vec![(sink, block(sink, vec![]))]),
         submitted: Mutex::default(),
+        faults: Faults::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("ws://{}", listener.local_addr().unwrap());
@@ -365,7 +387,7 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
         extract::{Path, State},
         routing::{get, post},
     };
-    let providers: Vec<_> = [1, 2]
+    let mut providers: Vec<_> = [1, 2]
         .map(|tier| {
             json!({
                 "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
@@ -373,6 +395,18 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
             })
         })
         .into();
+    if chain.faults.unusable_key {
+        let off_curve = (0u8..=255)
+            .map(|byte| [byte; 32])
+            .find(|key| secp256k1::XOnlyPublicKey::from_slice(key).is_err())
+            .unwrap();
+        for tier in [1, 2] {
+            providers.push(json!({
+                "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
+                "identity": "5".repeat(64), "escrow_pubkey": hex::encode(off_curve),
+            }));
+        }
+    }
     let providers = json!({
         "virtual_daa_score": H18_DAA, "window_daa": 18_000,
         "cohort": providers, "window": providers,
@@ -412,7 +446,17 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
         .route(
             "/api/v1/broadcast",
             post(|State(chain): State<Arc<Chain>>, Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                {
+                    let mut refusals = chain.faults.refusals.lock().unwrap();
+                    if *refusals > 0 {
+                        *refusals -= 1;
+                        let refusal = json!({"error": "Rejected transaction 00: synthetic refusal"});
+                        return (StatusCode::BAD_GATEWAY, Json(refusal)).into_response();
+                    }
+                }
                 Json(json!({"transaction_id": answer(&chain, broadcast_transaction(&body))}))
+                    .into_response()
             }),
         )
         .route(
@@ -468,6 +512,7 @@ async fn explorer_mode_prepares_submits_and_opens_answers_without_a_node() {
         utxos,
         blocks: Mutex::default(),
         submitted: Mutex::default(),
+        faults: Faults::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -508,5 +553,164 @@ async fn explorer_mode_prepares_submits_and_opens_answers_without_a_node() {
     assert_eq!(submitted.len(), 2);
     assert_ne!(submitted[0], submitted[1]);
     assert!(!directory.path().join("gateway-cursors").exists());
+    explorer.abort();
+}
+
+/// A backend on a mock explorer with the given faults and two funded outputs.
+async fn faulty_explorer(
+    directory: &std::path::Path,
+    faults: Faults,
+) -> (NativeBackend, Arc<Chain>, tokio::task::JoinHandle<()>) {
+    let network = NetworkId::with_suffix(NetworkType::Testnet, 10);
+    let wallet = {
+        let store = Store::open(directory).unwrap();
+        store.wallet(network, true).unwrap()
+    };
+    let utxos = (1..=2)
+        .map(|n| RpcUtxosByAddressesEntry {
+            address: Some(wallet.address.clone()),
+            outpoint: RpcTransactionOutpoint {
+                transaction_id: RpcHash::from_bytes([0x30 + n; 32]),
+                index: 0,
+            },
+            utxo_entry: RpcUtxoEntry::new(
+                1_000_000_000,
+                pay_to_address_script(&wallet.address),
+                1,
+                false,
+            ),
+        })
+        .collect();
+    let chain = Arc::new(Chain {
+        utxos,
+        blocks: Mutex::default(),
+        submitted: Mutex::default(),
+        faults,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let explorer = tokio::spawn(mock_explorer(listener, chain.clone()));
+    let config = Config {
+        network,
+        data_dir: directory.to_owned(),
+        rpc_url: "ws://127.0.0.1:9".into(),
+        encoding: WrpcEncoding::SerdeJson,
+    };
+    let backend = NativeBackend::connect(
+        config,
+        None,
+        Some(base),
+        Duration::from_secs(20),
+        None,
+        String::new(),
+    )
+    .await
+    .unwrap();
+    (backend, chain, explorer)
+}
+
+fn spent(directory: &std::path::Path) -> u64 {
+    fs::read(directory.join("gateway-spending.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map_or(0, |value| value["sompi"].as_u64().unwrap())
+}
+
+/// Request files in `directory`, not counting sub-directories.
+fn requests(directory: &std::path::Path) -> usize {
+    fs::read_dir(directory).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .count()
+    })
+}
+
+#[tokio::test]
+async fn explorer_mode_stops_before_paying_when_a_cohort_key_is_unusable() {
+    let directory = tempfile::tempdir().unwrap();
+    let faults = Faults {
+        unusable_key: true,
+        ..Faults::default()
+    };
+    let (backend, chain, explorer) = faulty_explorer(directory.path(), faults).await;
+    let models = backend.models().await.unwrap();
+    // The network only admits a request sealed to the whole cohort: nothing is signed or counted.
+    let Err(stopped) = backend
+        .complete(chat(models[2].cost_sompi, PROMPT), "unusable")
+        .await
+    else {
+        panic!("a request was sealed past an unusable key");
+    };
+    assert_eq!(stopped.code, "preparation_failed");
+    assert_eq!(requests(&directory.path().join("signed-requests")), 0);
+    assert_eq!(spent(directory.path()), 0);
+    assert!(chain.submitted.lock().unwrap().is_empty());
+    explorer.abort();
+}
+
+#[tokio::test]
+async fn explorer_mode_recovers_from_a_refusal_and_a_misshapen_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let faults = Faults {
+        refusals: Mutex::new(1),
+        misshapen_decision: true,
+        ..Faults::default()
+    };
+    let (backend, chain, explorer) = faulty_explorer(directory.path(), faults).await;
+    let models = backend.models().await.unwrap();
+    let jobs = directory.path().join("signed-requests");
+    let (chat_cost, decision_cost) = (models[2].cost_sompi, models[1].cost_sompi);
+
+    // Two outputs for three requests: it only works if the refused one frees its input. The
+    // refused request is set aside, not deleted, and its cost stays counted.
+    let Err(refused) = backend.complete(chat(chat_cost, PROMPT), "refused").await else {
+        panic!("a refused broadcast returned an answer");
+    };
+    assert_eq!(refused.code, "keryx_submission_rejected");
+    assert_eq!((requests(&jobs), requests(&jobs.join("refused"))), (0, 1));
+    assert_eq!(spent(directory.path()), chat_cost);
+    assert!(chain.submitted.lock().unwrap().is_empty());
+    assert!(backend.store.reserved(NETWORK).unwrap().is_empty());
+
+    let paid = backend.complete(chat(chat_cost, PROMPT), "chat").await.unwrap();
+    assert_eq!(paid.text, ANSWER);
+    // A signed request holds its input for a while, then no longer; an age that cannot be read
+    // keeps holding it.
+    assert_eq!(backend.store.reserved(NETWORK).unwrap().len(), 1);
+    let saved = fs::read_dir(&jobs)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .unwrap();
+    let dated = |shift: i64| {
+        let now = SystemTime::now();
+        let time = if shift < 0 {
+            now - Duration::from_secs(shift.unsigned_abs())
+        } else {
+            now + Duration::from_secs(shift.unsigned_abs())
+        };
+        fs::File::options()
+            .write(true)
+            .open(&saved)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        backend.store.reserved(NETWORK).unwrap().len()
+    };
+    assert_eq!(dated(3_600), 1);
+    assert_eq!(dated(-16 * 60), 0);
+
+    // The answer with one score too many is skipped for the well-formed one.
+    let decided = backend
+        .complete(decision(decision_cost), "decision")
+        .await
+        .unwrap()
+        .decision
+        .unwrap();
+    assert_eq!((decided.scores.len(), decided.selected_index), (2, 1));
+    assert_eq!(chain.submitted.lock().unwrap().len(), 2);
+    assert_eq!(spent(directory.path()), 2 * chat_cost + decision_cost);
     explorer.abort();
 }

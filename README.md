@@ -87,7 +87,7 @@ Each step of a tool loop is a separate paid request.
 
 `KERYX_GATEWAY_WEB` attaches web search results to the prompt: `off` (default), `auto` (only messages that need current information) or `on` (every message). A request that carries `web_search_options` always searches. The sources come back as `url_citation` annotations and in `keryx.web_sources`.
 
-The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`); the prompt itself stays sealed. When a request asks for a search and the search returns nothing, the gateway answers `503 web_search_unavailable` before anything is paid.
+The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`). The query is built from the last user message, and for a short message it is the whole message: do not ask for a search on text that must stay private. Without a search, nothing leaves the machine in clear. When a request asks for a search and the search returns nothing, the gateway answers `503 web_search_unavailable` before anything is paid.
 
 ## Decisions
 
@@ -127,12 +127,18 @@ Every successful answer carries a `keryx` object.
 | `accepting_block` | The block that accepted the answer |
 | `cost_sompi` | What the request cost |
 
+## What you trust
+
+- **The explorer API, by default.** With no node configured, the gateway learns from the explorer API which miners serve a model and seals the prompt to the keys it lists, then reads the answers from it. A compromised API could add a key of its own, read the prompts and supply answers. Set `KERYX_AGENT_RPC_URL` to a Keryx node you run to remove that trust.
+- **The miners of the tier.** The prompt is sealed to the miners serving the model, so each of them can read it. The gateway returns the first answer that opens and has the right form; it does not compare the miners' answers or check their signatures. A decision an agent acts on is therefore one miner's answer.
+- **This machine.** The wallet key and, for at least 48 hours, each request with the secret that opens its answers, are files in the wallet folder.
+
 ## Spending protection and retries
 
 - **Per-request cap.** A model that costs more than `KERYX_GATEWAY_MAX_COST_SOMPI` is refused with `402 spending_limit`.
 - **Daily cap.** Once `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` would be exceeded for the UTC day, requests are refused with `429 daily_limit_reached`.
 - **Refused before payment.** A wrong token, an unknown model, a malformed request or a cap that would be exceeded costs nothing.
-- **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request.
+- **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request. A new request the network refuses is set aside: its inputs are free again, and its cost stays counted for the day. When Keryx pauses requests, the gateway answers `503 keryx_requests_paused`; retrying with the same key later sends the same request, at no new cost. Saved requests and answers are kept for at least 48 hours, then removed the next time a request is signed.
 
 The gateway handles the requests of one agent. It prepares one request at a time from its wallet; calls sent at the same moment can be refused with `429 gateway_busy` or `422 preparation_failed`, and can be sent again.
 
@@ -193,6 +199,7 @@ curl http://127.0.0.1:8787/v1/models
 | `KERYX_RPC_URL` | `ws://127.0.0.1:24110` on mainnet and `ws://127.0.0.1:24210` on testnet-10. Use the JSON wRPC port. |
 | `KERYX_API_PORT` | `8787`. Update the Caddyfile if you change this port. |
 | `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. Holds request tracking, accounts and their wallets. |
+| `KERYX_DEPOSIT_SIGNUP` | `0`. Set it to `1` to let anyone open a deposit account online (`POST /v1/deposits`). |
 | `KERYX_TRUST_CADDY` | `0`. Set it to `1` with the supplied Caddyfile so the server rate-limits by the client IP reported by Caddy. |
 
 ### Publish the service over HTTPS

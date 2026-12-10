@@ -13,11 +13,35 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 const DEPOSIT_FILE: &str = "deposit.json";
+/// A signed request holds its inputs this long. Past it, the chain's own view of the wallet is
+/// enough: an accepted request has spent them, and reusing them voids one that never got through.
+const RESERVATION: Duration = Duration::from_secs(15 * 60);
+/// Signed requests, with the secret that opens their answers, are kept this long.
+pub(crate) const RETENTION: Duration = Duration::from_secs(48 * 3600);
+/// Where refused requests are set aside, inside the requests directory.
+const REFUSED_DIR: &str = "refused";
+
+/// Age of a file from its modification time; `None` when it cannot be read.
+fn age(path: &Path) -> Option<Duration> {
+    fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+/// Removes the regular files of `dir` older than `keep`.
+pub(crate) fn prune(dir: &Path, keep: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && age(&path).is_some_and(|age| age > keep) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 pub(crate) struct Wallet {
     pub key: Zeroizing<[u8; 32]>,
@@ -166,10 +190,24 @@ impl Store {
         Ok(prepared)
     }
 
+    /// Sets aside a signed request the network refused: it no longer holds its inputs nor its
+    /// preparation key, and stays on disk, with its secret, until its retention ends.
+    pub(crate) fn set_aside(&self, id: &str) -> Result<()> {
+        ensure!(valid_id(id), "expected a lowercase 64-character request ID");
+        let refused = self.jobs.join(REFUSED_DIR);
+        DirBuilder::new().recursive(true).create(&refused)?;
+        fs::rename(self.jobs.join(format!("{id}.json")), refused.join(format!("{id}.json")))?;
+        Ok(())
+    }
+
+    /// Inputs of the recently signed requests. Also drops the requests past their retention.
     pub(crate) fn reserved(&self, network: &str) -> Result<Outpoints> {
+        prune(&self.jobs, RETENTION);
+        prune(&self.jobs.join(REFUSED_DIR), RETENTION);
         let mut reserved = Outpoints::new();
         for entry in fs::read_dir(&self.jobs)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
@@ -177,7 +215,13 @@ impl Store {
             else {
                 continue;
             };
-            let prepared = self.get(id)?;
+            // An age that cannot be read keeps the reservation.
+            if age(&entry.path()).is_some_and(|age| age > RESERVATION) {
+                continue;
+            }
+            // A file that is not a request must not stop every request. Reserving less is safe:
+            // the network refuses an input spent twice.
+            let Ok(prepared) = self.get(id) else { continue };
             if prepared.network == network {
                 reserved.extend(prepared.transaction.inputs.iter().map(|i| {
                     (
@@ -192,7 +236,8 @@ impl Store {
 
     pub(crate) fn prepared(&self, key: &str) -> Result<Option<LocalRequest>> {
         for entry in fs::read_dir(&self.jobs)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
@@ -200,7 +245,21 @@ impl Store {
             else {
                 continue;
             };
-            let saved = self.get(id)?;
+            // Past its retention a request is gone, whether or not its file was removed yet.
+            if age(&entry.path()).is_some_and(|age| age > RETENTION) {
+                continue;
+            }
+            // Missing a saved request here would sign and pay a second one for the same key: only
+            // a file that is plainly not a request is passed over, never one that failed to open.
+            let file = match File::open(entry.path()) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context("read a saved request"),
+            };
+            let Ok(saved) = serde_json::from_reader::<_, LocalRequest>(file) else { continue };
+            if saved.transaction_id.to_string() != id {
+                continue;
+            }
             if saved.prepare_key.as_deref() == Some(key) {
                 return Ok(Some(saved));
             }
@@ -216,6 +275,18 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Writes `bytes` to `path` in one step, replacing what was there.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("missing wallet directory")?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing wallet directory")?;
     let mut file = NamedTempFile::new_in(parent)?;
@@ -225,4 +296,33 @@ pub(crate) fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn old_files_stop_reserving_then_are_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        // Not a request at all: it must not stop the scan.
+        let broken = store.jobs.join(format!("{}.json", "a".repeat(64)));
+        fs::write(&broken, b"not json").unwrap();
+        assert!(store.reserved("mainnet").unwrap().is_empty());
+        assert!(store.prepared("any").unwrap().is_none());
+        assert!(broken.exists());
+
+        let backdate = |age: Duration| {
+            let file = File::options().write(true).open(&broken).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        backdate(RETENTION - Duration::from_secs(60));
+        store.reserved("mainnet").unwrap();
+        assert!(broken.exists());
+        backdate(RETENTION + Duration::from_secs(60));
+        store.reserved("mainnet").unwrap();
+        assert!(!broken.exists());
+    }
 }

@@ -87,8 +87,10 @@ func (s *server) routes() http.Handler {
 	router.HandleFunc("GET /v1/requests/{id}", s.admit(s.status))
 	if s.hosted != nil {
 		router.HandleFunc("/mcp", s.admit(s.hosted.mcp))
-		router.HandleFunc("POST /v1/deposits", s.admit(s.hosted.openDeposit))
-		router.HandleFunc("OPTIONS /v1/deposits", s.hosted.depositPreflight)
+		if s.hosted.signup {
+			router.HandleFunc("POST /v1/deposits", s.admit(s.hosted.openDeposit))
+			router.HandleFunc("OPTIONS /v1/deposits", s.hosted.depositPreflight)
+		}
 		router.HandleFunc("POST /v1/agent/requests", s.admit(s.hosted.rest(s.hosted.restAsk)))
 		router.HandleFunc("GET /v1/agent/requests/{id}", s.admit(s.hosted.rest(s.hosted.restResult)))
 		router.HandleFunc("GET /v1/account", s.admit(s.hosted.rest(func(w http.ResponseWriter, r *http.Request, a *account) {

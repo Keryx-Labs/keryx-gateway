@@ -46,6 +46,15 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 	wallet := &depositWallet{}
 	h.agent = wallet
 	h.origins = map[string]bool{"https://app.example": true}
+	// Off by default: the route does not exist until the operator opens it.
+	s.hosted = h
+	closed := httptest.NewRequest("POST", "/v1/deposits", strings.NewReader("{}"))
+	closedReply := httptest.NewRecorder()
+	s.routes().ServeHTTP(closedReply, closed)
+	if closedReply.Code != 404 && closedReply.Code != 405 {
+		t.Fatalf("deposit route open by default: %d", closedReply.Code)
+	}
+	h.signup = true
 	s.hosted = h
 	api := s.routes()
 	user := strings.Repeat("12", 32)
@@ -111,5 +120,34 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 	}
 	if account(first) != 401 || account(renewed["api_key"].(string)) != 200 || wallet.created != 1 {
 		t.Fatal("renewal must replace the key without creating another deposit")
+	}
+}
+
+func TestHostedRegistryForgetsOldRequests(t *testing.T) {
+	root := t.TempDir()
+	registry, err := openRegistry(filepath.Join(root, "relay.db"), "mainnet", 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.db.Close()
+	s := &server{network: "mainnet", activation: 140_115_000, registry: registry, inFlight: make(chan struct{}, 16)}
+	h, err := newHosted(s, root, "unused-test-binary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &account{ID: "alice", MaxRequest: 80_000_000, MaxDaily: 80_000_000}
+	old := &hostedTask{ID: strings.Repeat("1", 64), Cost: 80_000_000, Created: time.Now().Add(-hostedRetention - time.Hour)}
+	if err := h.saveTask(a, old); err != nil {
+		t.Fatal(err)
+	}
+	fresh := &hostedTask{ID: strings.Repeat("2", 64), Cost: 80_000_000, Created: time.Now().UTC()}
+	if err := h.reserve(a, fresh); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if _, err := h.getTask(a, old.ID); !errors.Is(err, errUnknownRequest) {
+		t.Fatalf("an expired request stayed in the registry: %v", err)
+	}
+	if _, err := h.getTask(a, fresh.ID); err != nil {
+		t.Fatalf("the new request is missing: %v", err)
 	}
 }
