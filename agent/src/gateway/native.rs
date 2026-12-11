@@ -278,7 +278,7 @@ impl NativeBackend {
         request.web_sources = web_sources;
         if self.relay.is_none() && !self.node.is_explorer() {
             // Answers are searched from the sink seen before the first broadcast.
-            let sink = self.node.sink().await.map_err(|_| node_unavailable())?;
+            let sink = self.node.sink().await.map_err(node_error)?;
             let path = self.cursor_path(&request);
             fs::create_dir_all(path.parent().expect("cursor directory"))
                 .and_then(|()| fs::write(&path, sink.to_string()))
@@ -350,7 +350,7 @@ impl NativeBackend {
             .and_then(|text| text.trim().parse::<RpcHash>().ok())
         {
             Some(cursor) => cursor,
-            None => self.node.sink().await.map_err(|_| node_unavailable())?,
+            None => self.node.sink().await.map_err(node_error)?,
         };
         let mut seen = HashSet::new();
         loop {
@@ -358,7 +358,7 @@ impl NativeBackend {
                 .node
                 .blocks_from(low)
                 .await
-                .map_err(|_| node_unavailable())?;
+                .map_err(node_error)?;
             for (hash, block) in page.block_hashes.iter().zip(&page.blocks) {
                 if !seen.insert(*hash) {
                     continue;
@@ -489,7 +489,7 @@ impl NativeBackend {
     }
 
     async fn node_models(&self) -> Result<Vec<ChatModel>, ApiError> {
-        let (daa, tiers) = self.node.catalog().await.map_err(|_| node_unavailable())?;
+        let (daa, tiers) = self.node.catalog().await.map_err(node_error)?;
         if !self.params.h18_activation.is_active(daa) {
             return Ok(Vec::new());
         }
@@ -676,6 +676,18 @@ fn relay_unavailable() -> ApiError {
     )
 }
 
+/// A slow node is told apart from one that is down or not synced.
+fn node_error(error: anyhow::Error) -> ApiError {
+    if error.downcast_ref::<crate::node::RpcTimedOut>().is_some() {
+        return ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "keryx_timeout",
+            "The trusted Keryx node did not answer in time; it may be overloaded. Retry with the same Idempotency-Key or the same x402 payment so the request is not paid twice.",
+        );
+    }
+    node_unavailable()
+}
+
 fn node_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -686,4 +698,17 @@ fn node_unavailable() -> ApiError {
 
 fn invalid_reply() -> ApiError {
     ApiError::invalid_reply()
+}
+
+#[cfg(test)]
+mod node_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_node_is_not_reported_as_down() {
+        let slow = node_error(anyhow::Error::new(crate::node::RpcTimedOut));
+        assert_eq!((slow.status, slow.code), (StatusCode::GATEWAY_TIMEOUT, "keryx_timeout"));
+        let down = node_error(anyhow::anyhow!("trusted Keryx RPC: connection refused"));
+        assert_eq!((down.status, down.code), (StatusCode::SERVICE_UNAVAILABLE, "keryx_unavailable"));
+    }
 }

@@ -758,10 +758,22 @@ fn escrow_keys(
         .collect()
 }
 
+/// The trusted node did not answer within `RPC_TIMEOUT`.
+#[derive(Debug)]
+pub(crate) struct RpcTimedOut;
+
+impl std::fmt::Display for RpcTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the trusted Keryx RPC timed out")
+    }
+}
+
+impl std::error::Error for RpcTimedOut {}
+
 async fn call<T>(future: impl Future<Output = RpcResult<T>>) -> Result<T> {
     timeout(RPC_TIMEOUT, future)
         .await
-        .context("the trusted Keryx RPC timed out")?
+        .map_err(|_| anyhow::Error::new(RpcTimedOut))?
         .map_err(|error| anyhow!("trusted Keryx RPC: {error}"))
 }
 
