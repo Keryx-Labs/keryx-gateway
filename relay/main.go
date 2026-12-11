@@ -86,7 +86,7 @@ func run() error {
 	}
 	s := &server{
 		rpc: nodeEndpoint(rpcURL), network: network, activation: activation, registry: registry,
-		trustProxy: env("KERYX_TRUST_CADDY", "0") == "1", inFlight: make(chan struct{}, 16),
+		trustProxy: env("KERYX_TRUST_PROXY", "0") == "1", inFlight: make(chan struct{}, 16),
 	}
 	binary, err := agentBinary()
 	if err != nil {

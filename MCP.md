@@ -81,7 +81,7 @@ The examples create a mainnet account with spending limits of 3 KRX per request 
 ```powershell
 $env:KERYX_API_DATA_DIR = Join-Path $PWD 'keryx-service-mainnet'
 .\bin\windows-amd64\keryx-agent-api.exe account-create user1 300000000 2000000000
-$env:KERYX_TRUST_CADDY = '1'
+$env:KERYX_TRUST_PROXY = '1'
 .\bin\windows-amd64\keryx-agent-api.exe
 ```
 
@@ -90,7 +90,7 @@ $env:KERYX_TRUST_CADDY = '1'
 ```bash
 export KERYX_API_DATA_DIR="$PWD/keryx-service-mainnet"
 ./bin/linux-amd64/keryx-agent-api account-create user1 300000000 2000000000
-KERYX_TRUST_CADDY=1 ./bin/linux-amd64/keryx-agent-api
+KERYX_TRUST_PROXY=1 ./bin/linux-amd64/keryx-agent-api
 ```
 
 The wallet needs enough spendable KRX to cover the request cost and at least 0.2 KRX in change. The change returns to the account's wallet. The account holder can look up the deposit address with `keryx_account`. Protect and back up the service data directory so wallets and requests survive restarts and restores. The `wallets` directory contains the private keys. The file `accounts/<name>.json` contains the API key hash and spending limits. Set its `disabled` field to disable the account.
@@ -126,7 +126,7 @@ What a deposit does not change: the service still reads prompts and answers in c
 
 ### Publish the HTTPS endpoint
 
-Configure the domain in the supplied Caddy setup and start Caddy as described in [README.md](README.md#publish-the-service-over-https). Share the public MCP URL, `https://YOUR_DOMAIN/mcp`, with users. For clients that send an `Origin` header, list the permitted origins in `KERYX_MCP_ORIGINS`, separated by commas. Desktop MCP clients typically omit that header.
+Configure the domain in the supplied `nginx.conf` and add the certificate as described in [README.md](README.md#publish-the-service-over-https). Share the public MCP URL, `https://YOUR_DOMAIN/mcp`, with users. For clients that send an `Origin` header, list the permitted origins in `KERYX_MCP_ORIGINS`, separated by commas. Desktop MCP clients typically omit that header.
 
 ## Hosted HTTP API
 

@@ -14,7 +14,7 @@ Most users only need `keryx-gateway`. An agent that holds USDC rather than KRX c
 
 ## Download
 
-Each [release](https://github.com/Keryx-Labs/keryx-gateway/releases) carries a package for Linux x86-64, Windows x64, macOS Apple silicon and macOS Intel. A package holds the three programs, this README, `MCP.md`, the Caddyfile, the client configs and `SHA256SUMS`. Check the binaries against `SHA256SUMS` before the first run.
+Each [release](https://github.com/Keryx-Labs/keryx-gateway/releases) carries a package for Linux x86-64, Windows x64, macOS Apple silicon and macOS Intel. A package holds the three programs, this README, `MCP.md`, an nginx configuration, the client configs and `SHA256SUMS`. Check the binaries against `SHA256SUMS` before the first run.
 
 The macOS binaries are not signed. After unpacking, clear the quarantine flag with `xattr -dr com.apple.quarantine .` from the package folder.
 
@@ -216,7 +216,7 @@ This part is for operators of `keryx-agent-api`.
 The server needs a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`, listening for JSON wRPC on `127.0.0.1:24110` (add `--rpclisten-json=127.0.0.1:24110` to the node's command if needed). It listens for HTTP on `127.0.0.1:8787`.
 
 ```bash
-KERYX_TRUST_CADDY=1 ./keryx-agent-api
+KERYX_TRUST_PROXY=1 ./keryx-agent-api
 curl http://127.0.0.1:8787/v1/models
 ```
 
@@ -224,21 +224,24 @@ curl http://127.0.0.1:8787/v1/models
 | --- | --- |
 | `KERYX_NETWORK` | `mainnet`. Set it to `testnet-10` for testnet. |
 | `KERYX_RPC_URL` | `ws://127.0.0.1:24110` on mainnet and `ws://127.0.0.1:24210` on testnet-10. Use the JSON wRPC port. |
-| `KERYX_API_PORT` | `8787`. Update the Caddyfile if you change this port. |
+| `KERYX_API_PORT` | `8787`. Update `nginx.conf` if you change this port. |
 | `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. Holds request tracking, accounts and their wallets. |
 | `KERYX_DEPOSIT_SIGNUP` | `0`. Set it to `1` to let anyone open a deposit account online (`POST /v1/deposits`). |
 | `KERYX_AGENT_FLOAT_KEY_FILE` | Unset. A file holding the 64-hex private key of the service float. Required to open deposit accounts: their script lets the float complete a last request paid from an output worth exactly one request, adding a small input and getting it back. Fund the float's address with a few outputs of at least 0.2 KRX. |
-| `KERYX_TRUST_CADDY` | `0`. Set it to `1` with the supplied Caddyfile so the server rate-limits by the client IP reported by Caddy. |
+| `KERYX_TRUST_PROXY` | `0`. Set it to `1` behind the supplied `nginx.conf` so the server rate-limits by the client IP that nginx reports. Leave it at `0` when clients reach the server directly. |
 
 ### Publish the service over HTTPS
 
-Point a domain to the host, install Caddy, allow inbound TCP on ports 80 and 443, and keep the node's wRPC listeners on the local interface. Caddy manages the certificate ([Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https)).
+Point a domain to the host, install nginx and certbot, allow inbound TCP on ports 80 and 443, and keep the node's wRPC listeners on the local interface. Copy the supplied `nginx.conf`, set your domain in `server_name`, then let certbot add the certificate and its renewal:
 
 ```bash
-KERYX_DOMAIN=api.example.org caddy run --config ./Caddyfile --adapter caddyfile
+sudo cp nginx.conf /etc/nginx/sites-available/keryx-agent-api
+sudo ln -s /etc/nginx/sites-available/keryx-agent-api /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d api.example.org
 ```
 
-From another connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the server and Caddy as host services. To create accounts, follow [MCP.md](MCP.md#set-up-the-hosted-service).
+From another connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the server as a host service. To create accounts, follow [MCP.md](MCP.md#set-up-the-hosted-service).
 
 ### Native API
 
@@ -321,7 +324,7 @@ The automated tests use synthetic requests, answers and node replies. Each frame
 | `examples/` | Agent framework examples |
 | `plugins/elizaos/` | ElizaOS plugin that pays Keryx requests from the agent's own wallet |
 | `configs/` | MCP client configuration examples |
-| `Caddyfile` | HTTPS reverse proxy configuration |
+| `nginx.conf` | HTTPS reverse proxy configuration |
 
 ## References
 

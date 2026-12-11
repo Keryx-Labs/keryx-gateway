@@ -7,7 +7,7 @@ name: release
 #   keryx-gateway-<tag>-macos-arm64.tar.gz
 #   keryx-gateway-<tag>-macos-amd64.tar.gz
 # Each package holds keryx-gateway, keryx-agent, keryx-agent-api, the README, MCP.md, the
-# Caddyfile, the client configs, the licence notices and SHA256SUMS. Trigger by pushing a version
+# nginx.conf, the client configs, the licence notices and SHA256SUMS. Trigger by pushing a version
 # tag (`git tag v0.3.0 && git push origin v0.3.0`), or run manually from the Actions tab (a
 # `v0.0.0-dev-<run>` draft is created; delete it after).
 
@@ -74,7 +74,7 @@ jobs:
           name="keryx-gateway-${TAG}-linux-amd64"
           mkdir -p "dist/$name"
           cp bin/linux-amd64/keryx-gateway bin/linux-amd64/keryx-agent bin/linux-amd64/keryx-agent-api "dist/$name/"
-          cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
+          cp -r README.md MCP.md LICENSE nginx.conf configs notices "dist/$name/"
           (cd "dist/$name" && sha256sum keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
           tar -C dist -czf "dist/$name.tar.gz" "$name"
 
@@ -134,7 +134,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           $bins = 'keryx-gateway.exe', 'keryx-agent.exe', 'keryx-agent-api.exe'
           foreach ($b in $bins) { Copy-Item "bin/windows-amd64/$b" -Destination "dist/$name/" }
-          Copy-Item README.md, MCP.md, LICENSE, Caddyfile -Destination "dist/$name/"
+          Copy-Item README.md, MCP.md, LICENSE, nginx.conf -Destination "dist/$name/"
           Copy-Item configs, notices -Destination "dist/$name/" -Recurse
           $sums = foreach ($b in $bins) { "{0}  {1}" -f (Get-FileHash "dist/$name/$b" -Algorithm SHA256).Hash.ToLower(), $b }
           Set-Content -Path "dist/$name/SHA256SUMS" -Value $sums
@@ -186,7 +186,7 @@ jobs:
             cargo build --locked --release --manifest-path agent/Cargo.toml --target "$target"
             cp "agent/target/$target/release/keryx-agent" "agent/target/$target/release/keryx-gateway" "dist/$name/"
             chmod 755 "dist/$name/keryx-agent-api" "dist/$name/keryx-agent" "dist/$name/keryx-gateway"
-            cp -r README.md MCP.md LICENSE Caddyfile configs notices "dist/$name/"
+            cp -r README.md MCP.md LICENSE nginx.conf configs notices "dist/$name/"
             (cd "dist/$name" && shasum -a 256 keryx-gateway keryx-agent keryx-agent-api > SHA256SUMS)
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           done
