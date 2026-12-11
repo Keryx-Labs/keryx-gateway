@@ -101,6 +101,7 @@ An account can also be paid from a deposit that stays under the user's control. 
 
 - the **user key** withdraws the whole deposit at any time, to any address;
 - the **service key** can only pay one inference request per transaction: one input, the change back to the same deposit address, the reward to the inference vault, and at most the per-request limit leaving the deposit.
+- new deposits use script version 2, which needs the service float: the server refuses to open a deposit unless `KERYX_AGENT_FLOAT_KEY_FILE` is set. The version and the address are saved with each deposit, and a deposit that no longer rebuilds to its saved address is refused rather than used;
 - when the operator sets a service float (`KERYX_AGENT_FLOAT_KEY_FILE`), the service key can also pay the last request of a deposit output worth exactly one request, which leaves no room for change: the float adds a second input and takes back at most what it added, and the whole output, at most the per-request limit, pays the request. A deposit of ten times the price of a request therefore pays ten requests.
 
 The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The per-request limit is part of the script and cannot be raised later; the daily limit is enforced by the service. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
@@ -117,7 +118,7 @@ A user opens the account from a wallet page, which calls `POST /v1/deposits`. Th
 }
 ```
 
-The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of the text `KeryxDepositAuthV1|<network>|<user_pubkey>|<max_request_sompi>|<max_daily_sompi>|<timestamp>`. The timestamp must be within ten minutes of the server's time. The reply gives the account name, the API key (shown once), the deposit address and the service key of that deposit; the page should rebuild the script from the two keys and the limit and check that it hashes to the returned address before funding it. Sending a newer signed request for the same key and limit replaces the API key and the daily limit; a signed request is never accepted twice.
+The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of the text `KeryxDepositAuthV1|<network>|<user_pubkey>|<max_request_sompi>|<max_daily_sompi>|<timestamp>`. The timestamp must be within ten minutes of the server's time. The reply gives the account name, the API key (shown once), the deposit address, the service key and float key of that deposit, and its `script_version`; the page should rebuild the script from the two keys and the limit and check that it hashes to the returned address before funding it. Sending a newer signed request for the same key and limit replaces the API key and the daily limit; a signed request is never accepted twice.
 
 A browser page on another origin must be listed in `KERYX_MCP_ORIGINS`. An operator can also create such an account on the server with `keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI`.
 

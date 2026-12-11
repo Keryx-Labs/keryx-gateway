@@ -156,6 +156,12 @@ impl Store {
         })
     }
 
+    /// The deposit terms this wallet serves.
+    pub(crate) fn deposit_terms(&self) -> Result<Terms> {
+        let file = File::open(self.root.join(DEPOSIT_FILE)).context("this wallet serves no deposit")?;
+        Ok(serde_json::from_reader(file)?)
+    }
+
     /// Binds this wallet to a user's deposit. The terms never change afterwards.
     pub(crate) fn set_deposit_terms(&self, terms: &Terms) -> Result<()> {
         let path = self.root.join(DEPOSIT_FILE);

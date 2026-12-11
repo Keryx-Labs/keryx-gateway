@@ -34,7 +34,7 @@
 //! The user withdraws at any time with their own key. The service key can only pay an inference
 //! request, with at most `cap` sompi leaving the deposit per request.
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use keryx_addresses::{Address, Prefix};
 use keryx_consensus_core::{
     hashing::sighash_type::SIG_HASH_ALL,
@@ -66,6 +66,24 @@ pub(crate) struct Terms {
     /// The service's float key, x-only in hex: it completes the last request of a deposit output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) float_pubkey: Option<String>,
+    /// Which script the deposit address commits to. Absent on deposits opened before versions:
+    /// 1 without a float key, 2 with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) script_version: Option<u8>,
+    /// The deposit address computed when the deposit was opened, checked on every load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) address: Option<String>,
+}
+
+/// Script version of every new deposit.
+pub(crate) const SCRIPT_VERSION: u8 = 2;
+
+impl Terms {
+    /// The script version these terms commit to.
+    pub(crate) fn version(&self) -> u8 {
+        self.script_version
+            .unwrap_or(if self.float_pubkey.is_some() { 2 } else { 1 })
+    }
 }
 
 /// The float's private key, from the file named by `KERYX_AGENT_FLOAT_KEY_FILE` (64 hex characters).
@@ -283,7 +301,19 @@ impl Deposit {
             }
             None => None,
         };
-        Self::new(&user, service, float.as_ref(), terms.cap_sompi, prefix)
+        match terms.version() {
+            1 => ensure!(float.is_none(), "a version 1 deposit has no float key"),
+            2 => ensure!(float.is_some(), "a version 2 deposit needs a float key"),
+            other => bail!("unknown deposit script version {other}"),
+        }
+        let deposit = Self::new(&user, service, float.as_ref(), terms.cap_sompi, prefix)?;
+        if let Some(address) = &terms.address {
+            ensure!(
+                *address == deposit.address.to_string(),
+                "the deposit script no longer matches the saved deposit address"
+            );
+        }
+        Ok(deposit)
     }
 
     /// Signs every input of `tx` on the service branch, or on the user branch.
@@ -719,6 +749,8 @@ mod tests {
             user_pubkey: hex::encode(escrow_pubkey_of(&c.user).unwrap()),
             cap_sompi: CAP,
             float_pubkey: None,
+            script_version: None,
+            address: None,
         };
         let service = escrow_pubkey_of(&c.service).unwrap();
         let again = Deposit::from_terms(&terms, &service, Prefix::Mainnet).unwrap();
@@ -734,6 +766,20 @@ mod tests {
         assert!(Deposit::new(&service, &key(5), Some(&service), CAP, Prefix::Mainnet).is_err());
         // The float key is part of the address; an old deposit keeps its address.
         let with_float = Terms { float_pubkey: Some(hex::encode(escrow_pubkey_of(&c.float).unwrap())), ..terms.clone() };
+        // Versions: inferred when absent, checked against the float key, and the saved address.
+        assert_eq!(terms.version(), 1);
+        assert_eq!(with_float.version(), 2);
+        let v2_without_float = Terms { script_version: Some(2), ..terms.clone() };
+        assert!(Deposit::from_terms(&v2_without_float, &service, Prefix::Mainnet).is_err());
+        let v1_with_float = Terms { script_version: Some(1), ..with_float.clone() };
+        assert!(Deposit::from_terms(&v1_with_float, &service, Prefix::Mainnet).is_err());
+        let unknown = Terms { script_version: Some(3), ..with_float.clone() };
+        assert!(Deposit::from_terms(&unknown, &service, Prefix::Mainnet).is_err());
+        let built = Deposit::from_terms(&with_float, &service, Prefix::Mainnet).unwrap();
+        let pinned = Terms { address: Some(built.address.to_string()), ..with_float.clone() };
+        assert!(Deposit::from_terms(&pinned, &service, Prefix::Mainnet).is_ok());
+        let moved = Terms { address: Some(c.deposit.address.to_string()), ..with_float.clone() };
+        assert!(Deposit::from_terms(&moved, &service, Prefix::Mainnet).is_err());
         assert_ne!(
             Deposit::from_terms(&with_float, &service, Prefix::Mainnet).unwrap().address.to_string(),
             c.deposit.address.to_string()

@@ -86,6 +86,8 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errDepositReplay):
 		problem(w, http.StatusConflict, "signature_already_used", "Sign the request again with the current time.")
+	case errors.Is(err, errDepositMoved):
+		problem(w, http.StatusConflict, "deposit_mismatch", "This deposit no longer matches its terms. Contact the service operator before sending funds.")
 	case errors.Is(err, errDepositFull):
 		problem(w, http.StatusServiceUnavailable, "accounts_full", "The service accepts no new account for now.")
 	case err != nil:
@@ -93,7 +95,7 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply(w, http.StatusOK, map[string]any{
 			"account": created.ID, "api_key": token, "network": created.Network,
-			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey, "float_pubkey": created.FloatPubkey,
+			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey, "float_pubkey": created.FloatPubkey, "script_version": created.ScriptVersion,
 			"cap_sompi": created.MaxRequest, "max_daily_sompi": created.MaxDaily, "wallet_custody": custody(created),
 		})
 	}
@@ -102,6 +104,8 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 var (
 	errDepositReplay = errors.New("signature already used")
 	errDepositFull   = errors.New("too many accounts")
+	// The saved deposit address no longer matches what its terms rebuild: never hand it out.
+	errDepositMoved = errors.New("deposit address no longer matches its terms")
 )
 
 // depositAccountID is stable for a user key and a cap: the same terms always reach the same deposit.
@@ -122,6 +126,21 @@ func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) 
 		if json.Unmarshal(raw, &saved) != nil || saved.UserPubkey != input.UserPubkey || saved.MaxRequest != input.MaxRequest {
 			return nil, "", errors.New("saved deposit account does not match")
 		}
+		output, err := h.agent.run(ctx, filepath.Join(h.root, "wallets", id), []string{"deposit-info"}, nil)
+		if err != nil {
+			return nil, "", errDepositMoved
+		}
+		var current struct {
+			Address string `json:"funding_address"`
+			Version int    `json:"script_version"`
+		}
+		if json.Unmarshal(output, &current) != nil || current.Address != saved.FundingAddress {
+			return nil, "", errDepositMoved
+		}
+		// Accounts opened before versions learn theirs from the wallet.
+		if saved.ScriptVersion == 0 {
+			saved.ScriptVersion = current.Version
+		}
 		if input.Timestamp <= saved.AuthTime {
 			return nil, "", errDepositReplay
 		}
@@ -141,11 +160,12 @@ func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) 
 			Address string `json:"funding_address"`
 			Service string `json:"service_pubkey"`
 			Float   string `json:"float_pubkey"`
+			Version int    `json:"script_version"`
 		}
-		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) || (initialized.Float != "" && !hashText(initialized.Float)) {
+		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) || (initialized.Float != "" && !hashText(initialized.Float)) || initialized.Version < 1 {
 			return nil, "", errors.New("wallet did not return the deposit")
 		}
-		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, MaxRequest: input.MaxRequest, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float}
+		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, MaxRequest: input.MaxRequest, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float, ScriptVersion: initialized.Version}
 	default:
 		return nil, "", err
 	}

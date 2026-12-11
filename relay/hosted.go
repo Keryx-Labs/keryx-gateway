@@ -45,7 +45,9 @@ type account struct {
 	ServicePubkey string `json:"service_pubkey,omitempty"`
 	// The service float that completes a deposit output's last request, part of the deposit script.
 	FloatPubkey string `json:"float_pubkey,omitempty"`
-	AuthTime    int64  `json:"auth_time,omitempty"`
+	// Version of the deposit script; 0 on accounts opened before versions.
+	ScriptVersion int   `json:"script_version,omitempty"`
+	AuthTime      int64 `json:"auth_time,omitempty"`
 }
 
 type askInput struct {
@@ -249,6 +251,7 @@ func createAccountFor(args []string, userPubkey string) error {
 		Address string `json:"funding_address"`
 		Service string `json:"service_pubkey"`
 		Float   string `json:"float_pubkey"`
+		Version int    `json:"script_version"`
 	}
 	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" || (initialized.Float != "" && !hashText(initialized.Float)) {
 		return errors.New("wallet did not return its funding address")
@@ -259,7 +262,7 @@ func createAccountFor(args []string, userPubkey string) error {
 	}
 	token := "kx_" + args[0] + "_" + hex.EncodeToString(secret)
 	hash := sha256.Sum256([]byte(token))
-	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float}
+	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float, ScriptVersion: initialized.Version}
 	data, err := json.MarshalIndent(account, "", "  ")
 	if err != nil {
 		return err
@@ -592,6 +595,9 @@ func (h *hostedService) accountInfo(a *account) (any, error) {
 		info["service_pubkey"] = a.ServicePubkey
 		if a.FloatPubkey != "" {
 			info["float_pubkey"] = a.FloatPubkey
+		}
+		if a.ScriptVersion != 0 {
+			info["script_version"] = a.ScriptVersion
 		}
 	}
 	return info, err

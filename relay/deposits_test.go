@@ -13,7 +13,11 @@ import (
 )
 
 // depositWallet stands in for the wallet component: one signature is valid, one deposit per directory.
-type depositWallet struct{ created int }
+type depositWallet struct {
+	created int
+	// Set to make the deposit rebuild to another address than the saved one.
+	moved bool
+}
 
 var goodSignature = strings.Repeat("ab", 64)
 
@@ -26,7 +30,12 @@ func (wallet *depositWallet) run(_ context.Context, _ string, args []string, _ [
 		return []byte(`{"ok":true}`), nil
 	case "deposit-init":
 		wallet.created++
-		return json.Marshal(map[string]string{"funding_address": "keryx:ptest" + args[2], "service_pubkey": strings.Repeat("cd", 32)})
+		return json.Marshal(map[string]any{"funding_address": "keryx:ptest" + args[2], "service_pubkey": strings.Repeat("cd", 32), "float_pubkey": strings.Repeat("ef", 32), "script_version": 2})
+	case "deposit-info":
+		if wallet.moved {
+			return json.Marshal(map[string]any{"funding_address": "keryx:pmoved", "script_version": 2})
+		}
+		return json.Marshal(map[string]any{"funding_address": "keryx:ptest500000000", "script_version": 2})
 	}
 	return nil, errors.New("unexpected wallet operation")
 }
@@ -120,6 +129,14 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 	}
 	if account(first) != 401 || account(renewed["api_key"].(string)) != 200 || wallet.created != 1 {
 		t.Fatal("renewal must replace the key without creating another deposit")
+	}
+	if renewed["script_version"] != float64(2) || renewed["float_pubkey"] != strings.Repeat("ef", 32) {
+		t.Fatalf("the reply must carry the script version and float key: %v", renewed)
+	}
+	// A deposit that no longer rebuilds to its saved address is never handed out again.
+	wallet.moved = true
+	if code, reply := post(terms(now+2, goodSignature), ""); code != 409 || reply["error"].(map[string]any)["code"] != "deposit_mismatch" {
+		t.Fatalf("a moved deposit was handed out: %d %v", code, reply)
 	}
 }
 

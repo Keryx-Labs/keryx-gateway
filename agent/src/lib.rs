@@ -334,23 +334,38 @@ pub async fn run_agent() -> Result<()> {
                 json!({"network": config.network.to_string(), "funding_address": wallet.funding_address().to_string()})
             );
         }
+        "deposit-info" if args.len() == 1 => {
+            // Loading the wallet rebuilds the deposit from its terms and checks the saved address.
+            let wallet = store.wallet(config.network, false)?;
+            let deposit = wallet.deposit.as_ref().context("this wallet serves no deposit")?;
+            println!(
+                "{}",
+                json!({
+                    "network": config.network.to_string(),
+                    "funding_address": deposit.address.to_string(),
+                    "script_version": store.deposit_terms()?.version(),
+                })
+            );
+        }
         "deposit-init" if args.len() == 3 => {
-            let float_pubkey = match deposit::float_key()? {
-                Some(key) => Some(hex::encode(keryx_inference::escrow_pubkey_of(&key)?)),
-                None => None,
-            };
-            let terms = deposit::Terms {
+            // Every new deposit uses the current script, which needs the service float.
+            let float = deposit::float_key()?
+                .context("set KERYX_AGENT_FLOAT_KEY_FILE: new deposits need the service float")?;
+            let mut terms = deposit::Terms {
                 user_pubkey: args[1].to_ascii_lowercase(),
                 cap_sompi: args[2].parse().context("invalid cap in sompi")?,
-                float_pubkey,
+                float_pubkey: Some(hex::encode(keryx_inference::escrow_pubkey_of(&float)?)),
+                script_version: Some(deposit::SCRIPT_VERSION),
+                address: None,
             };
             // Creates the service key, checks the terms, then binds them to this wallet.
             let service = store.wallet(config.network, true)?;
-            deposit::Deposit::from_terms(
+            let built = deposit::Deposit::from_terms(
                 &terms,
                 &keryx_inference::escrow_pubkey_of(&service.key)?,
                 config.network.into(),
             )?;
+            terms.address = Some(built.address.to_string());
             store.set_deposit_terms(&terms)?;
             let wallet = store.wallet(config.network, false)?;
             let deposit = wallet.deposit.as_ref().context("the deposit was not saved")?;
@@ -363,6 +378,7 @@ pub async fn run_agent() -> Result<()> {
                     "service_pubkey": hex::encode(keryx_inference::escrow_pubkey_of(&wallet.key)?),
                     "cap_sompi": terms.cap_sompi,
                     "float_pubkey": terms.float_pubkey,
+                    "script_version": terms.version(),
                     "script": hex::encode(&deposit.script),
                 })
             );
