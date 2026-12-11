@@ -1,16 +1,16 @@
 # Keryx Gateway
 
-Keryx Gateway lets an AI agent, an application or a coding assistant use the open models served by Keryx miners. Every answer is a paid request on the Keryx network: the prompt travels sealed to the miners, and the reply comes back with an on-chain receipt.
+Keryx Gateway lets AI agents use the open models served by Keryx miners. Every answer is a paid request on the Keryx network: the prompt travels sealed to the miners, and the reply comes back with an on-chain receipt.
 
 The repository holds three programs.
 
 | Program | What it is for | Who holds the wallet |
 | --- | --- | --- |
 | `keryx-gateway` | An OpenAI-compatible HTTP API: chat, tool calling and typed decisions. Run it on your own machine, or host it and sell its requests for USDC with x402. No Keryx node to run. | You, or the operator who sells the requests |
-| `keryx-agent-api` | A hosted service for several users: an MCP server for coding assistants, and a relay for signed requests. Needs a Keryx node. | The operator, or each user through a deposit only they can withdraw |
+| `keryx-agent-api` | A hosted service for many agents: an account per agent with spending limits, an HTTP API, and a relay for signed requests. Needs a Keryx node. | The operator, or each user through a deposit only they can withdraw |
 | `keryx-agent` | The wallet component behind both, and a command-line client. | You, on your machine |
 
-Most users only need `keryx-gateway`. An agent that holds USDC rather than KRX can use a gateway that accepts [x402 payments](#pay-per-request-with-x402), with no account. Operators who want to offer Keryx to Claude Code, Codex, Cursor and other assistants run `keryx-agent-api`; see [MCP.md](MCP.md).
+Most users only need `keryx-gateway`. An agent that holds USDC rather than KRX can use a gateway that accepts [x402 payments](#pay-per-request-with-x402), with no account. Operators who want to serve many agents from one place, each with its own account and limits, run `keryx-agent-api`; see [Hosted accounts for agents](#hosted-accounts-for-agents).
 
 ## Download
 
@@ -203,11 +203,11 @@ These frameworks have been run against the gateway on mainnet. Each links to a s
 
 The examples disable client retries, because a retry without the same `Idempotency-Key` pays for a new request.
 
-## Coding assistants (MCP)
+## Hosted accounts for agents
 
-`keryx-agent-api` serves an MCP endpoint for Claude Code, Codex, VS Code with Copilot, Cursor, Cline and Gemini CLI. The assistant gets four tools: `keryx_models`, `keryx_account`, `keryx_ask` and `keryx_result`. Each user has an account with spending limits, paid either from a wallet the operator holds or from a deposit the user keeps control of.
+`keryx-agent-api` gives each agent an account with an API key and spending limits per request and per day. An account is paid either from a wallet the operator holds, or from a KRX deposit that only its owner can withdraw: the service can spend it on inference requests only, and the last request of a deposit is completed by the service, so a deposit of ten times the price of a request pays ten requests.
 
-[MCP.md](MCP.md) explains how to connect an assistant and how to run the service. Claude Code has been run against it on mainnet, including a paid request; the other assistants use the same configuration and have not been tested live.
+The agent submits a request with `POST /v1/agent/requests` (a `request_key` that makes retries safe, the `tier`, a spending cap `max_cost_sompi`, and a `prompt` or a `decision`), then reads the answer with `GET /v1/agent/requests/{request_id}`. `GET /v1/account` shows the deposit, its balance and the limits. [MCP.md](MCP.md) describes the HTTP API in full, the same tools over MCP, and how to run the service.
 
 ## Run the hosted service
 
@@ -238,7 +238,7 @@ Point a domain to the host, install Caddy, allow inbound TCP on ports 80 and 443
 KERYX_DOMAIN=api.example.org caddy run --config ./Caddyfile --adapter caddyfile
 ```
 
-From another connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the server and Caddy as host services. To create accounts and enable the `/mcp` endpoint, follow [MCP.md](MCP.md#set-up-the-hosted-service).
+From another connection, check `https://api.example.org/healthz` and `https://api.example.org/v1/models`. For continuous operation, run the server and Caddy as host services. To create accounts, follow [MCP.md](MCP.md#set-up-the-hosted-service).
 
 ### Native API
 
