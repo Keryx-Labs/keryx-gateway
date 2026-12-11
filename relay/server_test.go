@@ -50,6 +50,8 @@ func (r *replay) call(_ context.Context, method string, params any, result any) 
 		}}
 		raw, _ := json.Marshal(data)
 		return json.Unmarshal(raw, result)
+	case "getBalanceByAddress":
+		return json.Unmarshal([]byte(`{"balance":1230000000}`), result)
 	case "getSink":
 		r.tipReads++
 		return json.Unmarshal([]byte(`{"sink":"`+strings.Repeat("a", 64)+`"}`), result)

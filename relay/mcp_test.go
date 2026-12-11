@@ -238,7 +238,7 @@ func TestHostedMCPAccountRetryAndIsolation(t *testing.T) {
 		t.Fatalf("cross-account result access: %s", res.Body)
 	}
 	res = call(tokens["alice"], "tools/call", map[string]any{"name": "keryx_account", "arguments": map[string]any{}})
-	if !strings.Contains(res.Body.String(), `"reserved_today_sompi":80000000`) || strings.Contains(res.Body.String(), tokens["alice"]) {
+	if !strings.Contains(res.Body.String(), `"reserved_today_sompi":80000000`) || !strings.Contains(res.Body.String(), `"balance_sompi":1230000000`) || strings.Contains(res.Body.String(), tokens["alice"]) {
 		t.Fatalf("budget or key leakage: %s", res.Body)
 	}
 	args["prompt"] = "changed-question"

@@ -58,7 +58,7 @@ func toolCatalog() []mcpTool {
 	}
 	return []mcpTool{
 		{Name: "keryx_models", Description: "List Keryx inference models, current eligible miners and minimum request costs. One KRX is 100000000 sompi.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
-		{Name: "keryx_account", Description: "Read this API key's funding address, request limits and today's reserved spend. This dedicated Keryx wallet is managed by the service operator.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
+		{Name: "keryx_account", Description: "Read this API key's funding address, balance, request limits and today's reserved spend. Amounts are in sompi of KRX: one KRX is 100000000 sompi. wallet_custody is user when only the user can withdraw the funds, server when the service operator holds the wallet.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
 		{Name: "keryx_ask", Description: "Submit a paid chat or decision request to Keryx. This hosted service processes the plaintext. Check keryx_models for the active tier and model ID. Supply a stable request_key and spending cap in sompi. Retry with the same key and arguments to reuse the transaction. Returns request_id for keryx_result.", InputSchema: ask, Annotations: map[string]bool{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}},
 		{Name: "keryx_result", Description: "Get a Keryx request's status and any decrypted answer for this account. Poll no faster than every three seconds. Request ID comes from keryx_ask.", InputSchema: objectSchema(map[string]any{"request_id": map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$"}}, "request_id"), Annotations: read},
 	}
