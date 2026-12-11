@@ -93,7 +93,7 @@ export KERYX_API_DATA_DIR="$PWD/keryx-service-mainnet"
 KERYX_TRUST_CADDY=1 ./bin/linux-amd64/keryx-agent-api
 ```
 
-The wallet needs enough spendable KRX to cover the request cost and at least 1 KRX in change. The change returns to the account's wallet. The account holder can look up the deposit address with `keryx_account`. Protect and back up the service data directory so wallets and requests survive restarts and restores. The `wallets` directory contains the private keys. The file `accounts/<name>.json` contains the API key hash and spending limits. Set its `disabled` field to disable the account.
+The wallet needs enough spendable KRX to cover the request cost and at least 0.2 KRX in change. The change returns to the account's wallet. The account holder can look up the deposit address with `keryx_account`. Protect and back up the service data directory so wallets and requests survive restarts and restores. The `wallets` directory contains the private keys. The file `accounts/<name>.json` contains the API key hash and spending limits. Set its `disabled` field to disable the account.
 
 ### Deposit accounts: the service never holds the funds
 
@@ -101,6 +101,7 @@ An account can also be paid from a deposit that stays under the user's control. 
 
 - the **user key** withdraws the whole deposit at any time, to any address;
 - the **service key** can only pay one inference request per transaction: one input, the change back to the same deposit address, the reward to the inference vault, and at most the per-request limit leaving the deposit.
+- when the operator sets a service float (`KERYX_AGENT_FLOAT_KEY_FILE`), the service key can also pay the last request of a deposit output worth exactly one request, which leaves no room for change: the float adds a second input and takes back at most what it added, and the whole output, at most the per-request limit, pays the request. A deposit of ten times the price of a request therefore pays ten requests.
 
 The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The per-request limit is part of the script and cannot be raised later; the daily limit is enforced by the service. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
 

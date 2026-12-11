@@ -335,9 +335,14 @@ pub async fn run_agent() -> Result<()> {
             );
         }
         "deposit-init" if args.len() == 3 => {
+            let float_pubkey = match deposit::float_key()? {
+                Some(key) => Some(hex::encode(keryx_inference::escrow_pubkey_of(&key)?)),
+                None => None,
+            };
             let terms = deposit::Terms {
                 user_pubkey: args[1].to_ascii_lowercase(),
                 cap_sompi: args[2].parse().context("invalid cap in sompi")?,
+                float_pubkey,
             };
             // Creates the service key, checks the terms, then binds them to this wallet.
             let service = store.wallet(config.network, true)?;
@@ -357,6 +362,7 @@ pub async fn run_agent() -> Result<()> {
                     "user_pubkey": terms.user_pubkey,
                     "service_pubkey": hex::encode(keryx_inference::escrow_pubkey_of(&wallet.key)?),
                     "cap_sompi": terms.cap_sompi,
+                    "float_pubkey": terms.float_pubkey,
                     "script": hex::encode(&deposit.script),
                 })
             );

@@ -31,7 +31,7 @@ export KERYX_AGENT_DATA_DIR="$PWD/keryx-wallet-mainnet"
 ./keryx-agent init
 ```
 
-`init` prints the wallet address. Send KRX to it. The wallet needs the cost of a request plus at least 1 KRX for the change output, which returns to the wallet. Keep the `keryx-wallet-mainnet` folder private and backed up: it holds the wallet key and the secrets that open the answers.
+`init` prints the wallet address. Send KRX to it. The wallet needs the cost of a request plus at least 0.2 KRX for the change output, which returns to the wallet. Keep the `keryx-wallet-mainnet` folder private and backed up: it holds the wallet key and the secrets that open the answers.
 
 **2. Start the gateway.**
 
@@ -227,6 +227,7 @@ curl http://127.0.0.1:8787/v1/models
 | `KERYX_API_PORT` | `8787`. Update the Caddyfile if you change this port. |
 | `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. Holds request tracking, accounts and their wallets. |
 | `KERYX_DEPOSIT_SIGNUP` | `0`. Set it to `1` to let anyone open a deposit account online (`POST /v1/deposits`). |
+| `KERYX_AGENT_FLOAT_KEY_FILE` | Unset. A file holding the 64-hex private key of the service float. New deposit accounts then accept a last request paid from an output worth exactly one request: the float adds a small input and gets it back. Fund the float's address with a few outputs of at least 0.2 KRX. |
 | `KERYX_TRUST_CADDY` | `0`. Set it to `1` with the supplied Caddyfile so the server rate-limits by the client IP reported by Caddy. |
 
 ### Publish the service over HTTPS

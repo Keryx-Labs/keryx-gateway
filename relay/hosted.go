@@ -43,7 +43,9 @@ type account struct {
 	UserPubkey string `json:"user_pubkey,omitempty"`
 	// The service key of that deposit, and the time of the last signed request for it.
 	ServicePubkey string `json:"service_pubkey,omitempty"`
-	AuthTime      int64  `json:"auth_time,omitempty"`
+	// The service float that completes a deposit output's last request, part of the deposit script.
+	FloatPubkey string `json:"float_pubkey,omitempty"`
+	AuthTime    int64  `json:"auth_time,omitempty"`
 }
 
 type askInput struct {
@@ -246,8 +248,9 @@ func createAccountFor(args []string, userPubkey string) error {
 	var initialized struct {
 		Address string `json:"funding_address"`
 		Service string `json:"service_pubkey"`
+		Float   string `json:"float_pubkey"`
 	}
-	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" {
+	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" || (initialized.Float != "" && !hashText(initialized.Float)) {
 		return errors.New("wallet did not return its funding address")
 	}
 	secret := make([]byte, 32)
@@ -256,7 +259,7 @@ func createAccountFor(args []string, userPubkey string) error {
 	}
 	token := "kx_" + args[0] + "_" + hex.EncodeToString(secret)
 	hash := sha256.Sum256([]byte(token))
-	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service}
+	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float}
 	data, err := json.MarshalIndent(account, "", "  ")
 	if err != nil {
 		return err
@@ -577,10 +580,19 @@ func (h *hostedService) accountInfo(a *account) (any, error) {
 		used, err = dailyUsage(tx.Bucket(hostedBucket), a, time.Now())
 		return err
 	})
-	info := map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_request_sompi": a.MaxRequest, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": custody(a), "day_timezone": "UTC"}
+	info := map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_request_sompi": a.MaxRequest, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": custody(a), "day_timezone": "UTC", "unit": "sompi (1 KRX = 100000000 sompi)"}
+	var balance struct {
+		Balance uint64 `json:"balance"`
+	}
+	if h.server.rpc != nil && h.server.rpc.call(context.Background(), "getBalanceByAddress", map[string]any{"address": a.FundingAddress}, &balance) == nil {
+		info["balance_sompi"] = balance.Balance
+	}
 	if a.UserPubkey != "" {
 		info["user_pubkey"] = a.UserPubkey
 		info["service_pubkey"] = a.ServicePubkey
+		if a.FloatPubkey != "" {
+			info["float_pubkey"] = a.FloatPubkey
+		}
 	}
 	return info, err
 }

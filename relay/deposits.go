@@ -93,7 +93,7 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply(w, http.StatusOK, map[string]any{
 			"account": created.ID, "api_key": token, "network": created.Network,
-			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey,
+			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey, "float_pubkey": created.FloatPubkey,
 			"cap_sompi": created.MaxRequest, "max_daily_sompi": created.MaxDaily, "wallet_custody": custody(created),
 		})
 	}
@@ -140,11 +140,12 @@ func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) 
 		var initialized struct {
 			Address string `json:"funding_address"`
 			Service string `json:"service_pubkey"`
+			Float   string `json:"float_pubkey"`
 		}
-		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) {
+		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) || (initialized.Float != "" && !hashText(initialized.Float)) {
 			return nil, "", errors.New("wallet did not return the deposit")
 		}
-		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, MaxRequest: input.MaxRequest, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service}
+		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, MaxRequest: input.MaxRequest, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float}
 	default:
 		return nil, "", err
 	}
