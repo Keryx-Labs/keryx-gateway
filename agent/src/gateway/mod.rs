@@ -150,7 +150,8 @@ impl<B: Backend> Gateway<B> {
     ) -> Result<(String, Option<x402::Verified>), ApiError> {
         match (access, &self.x402) {
             (Access::Pay, Some(x402)) => {
-                let verified = x402.verify(headers, input.tier(), path).await?;
+                let url = x402::resource_url(headers, path);
+                let verified = x402.verify(headers, input.tier(), &url).await?;
                 Ok((verified.key.clone(), Some(verified)))
             }
             _ => Ok((request_key(headers)?, None)),

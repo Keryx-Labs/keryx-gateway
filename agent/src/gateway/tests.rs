@@ -691,6 +691,7 @@ async fn x402_charges_after_the_answer_and_only_once() {
     let required = decode(unpaid.headers()["payment-required"].to_str().unwrap());
     let accepts = required["accepts"].as_array().unwrap().clone();
     assert_eq!(required["x402Version"], 2);
+    assert_eq!(required["resource"]["url"], format!("{base}/chat/completions"));
     assert_eq!(accepts.len(), 2);
     assert!(accepts.iter().all(|a| a["amount"] == "50000" && a["scheme"] == "exact"));
     assert_eq!(accepts[0]["network"], "eip155:84532");

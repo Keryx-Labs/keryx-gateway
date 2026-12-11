@@ -381,6 +381,28 @@ fn usd_text(units: u64) -> String {
     format!("{}.{fraction:0<2}", units / 1_000_000)
 }
 
+/// Absolute URL of the paid resource, as the client reached it; the bare path without a usable Host.
+pub(super) fn resource_url(headers: &HeaderMap, path: &str) -> String {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 255
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        });
+    let Some(host) = host else {
+        return path.to_owned();
+    };
+    let https = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
+    format!("{}://{host}{path}", if https { "https" } else { "http" })
+}
+
 /// Header value from base64 text.
 pub(super) fn header(value: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(value).ok()
@@ -401,6 +423,20 @@ mod tests {
         assert_eq!(usd_text(50_000), "0.05");
         assert_eq!(usd_text(1_000_000), "1.00");
         assert_eq!(usd_text(1_250_000), "1.25");
+    }
+
+    #[test]
+    fn the_resource_url_is_absolute_when_the_host_is_known() {
+        let path = "/v1/chat/completions";
+        let mut headers = HeaderMap::new();
+        assert_eq!(resource_url(&headers, path), path);
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:8788"));
+        assert_eq!(resource_url(&headers, path), "http://127.0.0.1:8788/v1/chat/completions");
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("host", HeaderValue::from_static("gw.example.com"));
+        assert_eq!(resource_url(&headers, path), "https://gw.example.com/v1/chat/completions");
+        headers.insert("host", HeaderValue::from_static("evil.com/x?"));
+        assert_eq!(resource_url(&headers, path), path);
     }
 
     #[test]
