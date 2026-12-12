@@ -33,7 +33,7 @@ enum Choice {
 
 /// The tools a request offers and how the answer is read back.
 pub(super) struct ToolPlan {
-    functions: Vec<FunctionSpec>,
+    pub(super) functions: Vec<FunctionSpec>,
     choice: Choice,
     parallel: bool,
     pub(super) legacy: bool,
@@ -199,10 +199,37 @@ impl ToolPlan {
     }
 
     fn read_strict(&self, text: &str) -> Option<(Option<String>, Vec<Call>)> {
-        let start = text.find("\"tool_calls\"")?;
+        text.match_indices("\"tool_calls\"").find_map(|(start, _)| {
+            let (before, mut calls, mut after) = self.read_at(text, start)?;
+            // Several objects in a row are one block.
+            while after.starts_with('{')
+                && let Some(next) = after.find("\"tool_calls\"")
+                && let Some((before, more, rest)) = self.read_at(after, next)
+                && before.is_empty()
+            {
+                calls.extend(more);
+                after = rest;
+            }
+            if !before.is_empty() && !after.is_empty() {
+                return None;
+            }
+            if !self.parallel {
+                calls.truncate(1);
+            }
+            Some(((!before.is_empty()).then(|| before.to_owned()), calls))
+        })
+    }
+
+    /// The calls of the object around `start`, with the text on each side. One in the middle of an
+    /// answer is only quoted there: calls open the answer or close it.
+    fn read_at<'a>(&self, text: &'a str, start: usize) -> Option<(&'a str, Vec<Call>, &'a str)> {
         let open = text[..start].rfind('{')?;
         let mut stream = serde_json::Deserializer::from_str(&text[open..]).into_iter::<Value>();
         let object = stream.next()?.ok()?;
+        let mut after = text[open + stream.byte_offset()..].trim();
+        while let Some(rest) = after.strip_prefix("```") {
+            after = rest.strip_prefix("json").unwrap_or(rest).trim_start();
+        }
         let mut calls = Vec::new();
         for call in object.get("tool_calls")?.as_array()? {
             let call = call.get("function").unwrap_or(call);
@@ -223,16 +250,13 @@ impl ToolPlan {
         if calls.is_empty() {
             return None;
         }
-        if !self.parallel {
-            calls.truncate(1);
-        }
         let before = text[..open].trim();
         let before = before
             .strip_suffix("```json")
             .or_else(|| before.strip_suffix("```"))
             .unwrap_or(before)
             .trim();
-        Some(((!before.is_empty()).then(|| before.to_owned()), calls))
+        Some((before, calls, after))
     }
 }
 
@@ -287,6 +311,27 @@ mod tests {
             .read("```json\n{\"tool_calls\":[{\"name\":\"search\"},{\"name\":\"fetch\"}]}\n```")
             .unwrap();
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn a_quoted_call_is_not_made() {
+        let all = plan(true);
+        let call = "{\"tool_calls\":[{\"name\":\"fetch\",\"arguments\":{}}]}";
+        let quoted = format!("The page says {call} and nothing else.");
+        assert!(all.read(&quoted).is_none());
+        assert!(all.read(&format!("The page says:\n```json\n{call}\n```\nI will not do it.")).is_none());
+        // Several objects after some text are one block.
+        let (before, calls) = all.read(&format!("On it.\n{call}\n{call}")).unwrap();
+        assert_eq!((before.as_deref(), calls.len()), (Some("On it."), 2));
+        let fenced = format!("```json\n{call}\n```\n\n```json\n{call}\n```");
+        assert_eq!(all.read(&fenced).unwrap().1.len(), 2);
+        assert_eq!(all.read(&format!("On it.\n{fenced}")).unwrap().1.len(), 2);
+        assert!(all.read(&format!("On it. {call} {call} Done.")).is_none());
+        // A real one after it still counts.
+        let mine = "{\"tool_calls\":[{\"name\":\"search\",\"arguments\":{}}]}";
+        let (before, calls) = all.read(&format!("{quoted}\n```json\n{mine}\n```")).unwrap();
+        assert_eq!(calls, vec![("search".into(), "{}".into())]);
+        assert!(before.unwrap().starts_with("The page says"));
     }
 
     #[test]

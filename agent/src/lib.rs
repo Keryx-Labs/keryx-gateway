@@ -65,19 +65,53 @@ impl Config {
     }
 }
 
-/// Bytes per token in tenths, sized for digit-dense text.
+/// Bytes per token in tenths, for ordinary text.
 const BYTES_PER_TOKEN_X10: usize = 23;
 
-/// Longest chat prompt, in bytes, sent for `tier` under `max_tokens`.
-pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
+/// Tokens left for the prompt of `tier` under `max_tokens`.
+pub(crate) fn prompt_tokens(tier: u8, max_tokens: u32) -> usize {
     keryx_consensus_core::config::params::safe_prompt_len(
         tier,
         max_tokens,
         keryx_consensus_core::config::params::Lineup::H18,
     )
     .unwrap_or_default() as usize
-        * BYTES_PER_TOKEN_X10
-        / 10
+}
+
+/// Longest chat prompt, in bytes, sent for `tier` under `max_tokens`.
+pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
+    prompt_tokens(tier, max_tokens) * BYTES_PER_TOKEN_X10 / 10
+}
+
+/// Whether a chat prompt fits `tier` under `max_tokens`, with `reserve` bytes to spare. A miner
+/// drops a prompt over its context, after the request is paid.
+pub(crate) fn chat_prompt_fits(prompt: &str, tier: u8, max_tokens: u32, reserve: usize) -> bool {
+    prompt.len() + reserve <= chat_prompt_limit(tier, max_tokens)
+        && token_estimate(prompt) + reserve <= prompt_tokens(tier, max_tokens)
+}
+
+/// Tokens a text takes at most, or close to it, with any model of the lineup. Weights are measured
+/// on their tokenizers with random text of each kind.
+pub(crate) fn token_estimate(text: &str) -> usize {
+    let mut tenths = 0;
+    let mut chars = text.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        tenths += match c {
+            'a'..='z' if previous.is_ascii_alphabetic() => 5,
+            'A'..='Z' if previous.is_ascii_alphabetic() => 7,
+            ' ' if chars.peek().is_some_and(char::is_ascii_alphabetic) => 0,
+            ' ' if previous == ' ' => 3,
+            '\0'..='\x7f' => 10,
+            '\u{80}'..='\u{24f}' => 15,
+            '\u{250}'..='\u{7ff}' => 10,
+            '\u{3400}'..='\u{9fff}' => 21,
+            '\u{800}'..='\u{ffff}' => 27,
+            _ => 30,
+        };
+        previous = c;
+    }
+    tenths / 10
 }
 
 /// Longest encoded decision, in bytes, sent for the decision `tier`.
@@ -187,18 +221,27 @@ struct Answer {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum AnswerContent {
-    Chat { text: String },
+    Chat {
+        text: String,
+        /// Tokens of the answer, when it carries them.
+        #[serde(skip)]
+        tokens: Option<u32>,
+    },
     Decision { decision: DecisionResult },
 }
 
 /// Decoded plaintext of an answer without the token ids trailer: a decision, or chat text.
 fn answer_content(decision: bool, body: &[u8]) -> Option<AnswerContent> {
-    let text = keryx_verifiable_inference::answer::decode(body).map_or(body, |(text, _)| text);
+    let (text, tokens) = match keryx_verifiable_inference::answer::decode(body) {
+        Some((text, ids)) => (text, u32::try_from(ids.len()).ok()),
+        None => (body, None),
+    };
     if decision {
         return DecisionResult::decode(text).map(|decision| AnswerContent::Decision { decision });
     }
     Some(AnswerContent::Chat {
         text: String::from_utf8_lossy(text).into_owned(),
+        tokens,
     })
 }
 
@@ -419,7 +462,7 @@ pub async fn run_agent() -> Result<()> {
                     let wallet = store.wallet(config.network, false)?;
                     let reserved = store.reserved(&config.network.to_string())?;
                     let node = Node::connect(&config, wallet).await?;
-                    let mut request = node.prepare(&input, expected_model, &reserved).await?;
+                    let mut request = node.prepare(&input, expected_model, &reserved, true).await?;
                     request.prepare_key = Some(key.clone());
                     request.prepare_fingerprint = Some(fingerprint);
                     store.save(&request)?;
@@ -483,7 +526,7 @@ pub async fn run_agent() -> Result<()> {
             let wallet = store.wallet(config.network, false)?;
             let reserved = store.reserved(&config.network.to_string())?;
             let node = Node::connect(&config, wallet).await?;
-            let request = node.prepare(&input, None, &reserved).await?;
+            let request = node.prepare(&input, None, &reserved, true).await?;
             store.save(&request)?;
             println!(
                 "{}",
@@ -527,4 +570,31 @@ pub async fn run_agent() -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prompt_size_tests {
+    use super::*;
+
+    #[test]
+    fn dense_text_is_counted_by_its_tokens() {
+        // Most tokens measured for 12,000 bytes of each, over the chat models of the lineup.
+        let repeated = |unit: &str| unit.repeat(12_000 / unit.len());
+        for (text, measured) in [
+            (repeated("8274619305"), 12_000),
+            (repeated("4821.0935,17.2204\n"), 11_900),
+            (repeated("a b "), 6_000),
+            (repeated("a\n\n\tb "), 10_000),
+            (repeated("#$%^&*()[]{}"), 11_500),
+        ] {
+            assert!(token_estimate(&text) * 100 >= measured * 98, "{:?}", &text[..20]);
+        }
+        let digits = "7".repeat(40_000);
+        assert!(digits.len() < chat_prompt_limit(2, 256));
+        assert!(!chat_prompt_fits(&digits, 2, 256, 0));
+        assert!(chat_prompt_fits(&digits[..30_000], 2, 256, 0));
+        // Ordinary text keeps most of the room.
+        let words = "The quick brown fox jumps over the lazy dog near the river bank. ".repeat(920);
+        assert!(words.len() > 59_000 && chat_prompt_fits(&words, 2, 256, 256));
+    }
 }

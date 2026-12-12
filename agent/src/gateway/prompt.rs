@@ -18,6 +18,15 @@ pub(crate) struct Augment {
     pub(super) question: Zeroizing<String>,
 }
 
+/// Whether a chat prompt is sure to fit its model with all that is added to it, since a token is at
+/// least one byte. Asked of clients who pay per request: a prompt made to be dropped by the miners
+/// would cost the operator its price.
+pub(super) fn surely_fits(input: &RequestInput) -> bool {
+    let web = input.augment.as_ref().is_some_and(|augment| augment.web_query.is_some());
+    let added = DATE_RESERVE + if web { web::BUDGET_BYTES + DATE_RESERVE } else { 0 };
+    input.decision.is_some() || input.prompt.len() + added <= crate::prompt_tokens(input.tier, input.max_tokens)
+}
+
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -112,6 +121,7 @@ pub(super) async fn finish(
         return Ok(None);
     };
     let limit = crate::chat_prompt_limit(input.tier, input.max_tokens);
+    let tokens = crate::prompt_tokens(input.tier, input.max_tokens);
     let date = date_line(now_secs());
     let mut head = date.clone();
     let mut tail = String::new();
@@ -119,7 +129,12 @@ pub(super) async fn finish(
     if let Some(query) = &augment.web_query {
         let reply = language::reply_line(&augment.question);
         let fixed = input.prompt.len() + date.len() + GUIDANCE.len() + reply.len() + 2;
-        let cap = web::BUDGET_BYTES.min(limit.saturating_sub(fixed + DATE_RESERVE));
+        // Web text is counted as if each byte were a token.
+        let left = tokens.saturating_sub(crate::token_estimate(&input.prompt) + fixed - input.prompt.len() + DATE_RESERVE);
+        let cap = web::BUDGET_BYTES.min(limit.saturating_sub(fixed + DATE_RESERVE)).min(left);
+        if cap < web::MIN_BYTES && augment.web_required {
+            return Err(ApiError::invalid("The conversation leaves no room for web results."));
+        }
         let found = if cap >= web::MIN_BYTES {
             web::search(client, endpoint, query, cap).await
         } else {

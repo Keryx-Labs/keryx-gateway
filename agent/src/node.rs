@@ -296,6 +296,7 @@ impl Node {
         input: &RequestInput,
         expected_model: Option<[u8; 32]>,
         reserved: &Outpoints,
+        wait_for_change: bool,
     ) -> Result<LocalRequest> {
         let daa = self.status(true).await?;
         let params = Params::from(self.network);
@@ -322,11 +323,17 @@ impl Node {
             !current.is_empty(),
             "no eligible miner currently serves this model"
         );
-        let selected = match self
-            .select_inputs_when_mature(daa, reserved, reward + fee + MIN_CHANGE)
-            .await
-        {
+        let required = reward + fee + MIN_CHANGE;
+        let selected = if wait_for_change {
+            self.select_inputs_when_mature(daa, reserved, required).await
+        } else {
+            self.select_inputs(daa, reserved, required).await
+        };
+        let selected = match selected {
             Ok(selected) => selected,
+            Err(error) if !wait_for_change && error.downcast_ref::<ChangeMaturing>().is_some() => {
+                return Err(error);
+            }
             Err(error) => match self.select_completed(daa, reserved, reward + fee).await? {
                 Some(selected) => selected,
                 None => return Err(error),
@@ -669,7 +676,7 @@ fn request_prompt(
     );
     ensure!(
         !input.prompt.trim().is_empty()
-            && input.prompt.len() <= crate::chat_prompt_limit(input.tier, input.max_tokens),
+            && crate::chat_prompt_fits(&input.prompt, input.tier, input.max_tokens, 0),
         "the prompt must be non-empty and fit the model's context"
     );
     Ok(Zeroizing::new(input.prompt.as_bytes().to_vec()))

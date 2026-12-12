@@ -199,9 +199,10 @@ impl Store {
 
     pub(crate) fn get(&self, id: &str) -> Result<LocalRequest> {
         ensure!(valid_id(id), "expected a lowercase 64-character request ID");
-        let file = File::open(self.jobs.join(format!("{id}.json")))
+        let bytes = fs::read(self.jobs.join(format!("{id}.json")))
+            .map(Zeroizing::new)
             .context("local request was not found")?;
-        let prepared: LocalRequest = serde_json::from_reader(file)?;
+        let prepared: LocalRequest = serde_json::from_slice(&bytes)?;
         ensure!(
             prepared.transaction_id.to_string() == id,
             "local request ID does not match the file"

@@ -44,6 +44,8 @@ struct Chain {
 struct Faults {
     /// Broadcasts still to refuse, as the node would.
     refusals: Mutex<u32>,
+    /// Broadcasts answered as paused.
+    pauses: Mutex<u32>,
     /// A miner of each tier announces a key that is not a curve point.
     unusable_key: bool,
     /// A decision is first answered with one score too many.
@@ -455,6 +457,14 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
                         return (StatusCode::BAD_GATEWAY, Json(refusal)).into_response();
                     }
                 }
+                {
+                    let mut pauses = chain.faults.pauses.lock().unwrap();
+                    if *pauses > 0 {
+                        *pauses -= 1;
+                        let paused = json!({"error": "Requests are paused. Nothing has been sent."});
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(paused)).into_response();
+                    }
+                }
                 Json(json!({"transaction_id": answer(&chain, broadcast_transaction(&body))}))
                     .into_response()
             }),
@@ -712,5 +722,58 @@ async fn explorer_mode_recovers_from_a_refusal_and_a_misshapen_answer() {
     assert_eq!((decided.scores.len(), decided.selected_index), (2, 1));
     assert_eq!(chain.submitted.lock().unwrap().len(), 2);
     assert_eq!(spent(directory.path()), 2 * chat_cost + decision_cost);
+    explorer.abort();
+}
+
+#[tokio::test]
+async fn a_pause_costs_nothing_and_stops_new_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let faults = Faults { pauses: Mutex::new(1), ..Faults::default() };
+    let (backend, chain, explorer) = faulty_explorer(directory.path(), faults).await;
+    let cost = backend.models().await.unwrap()[2].cost_sompi;
+    let jobs = directory.path().join("signed-requests");
+    // The second one is refused before anything is signed: the mock would accept it.
+    for key in ["first", "second", "first"] {
+        let paused = backend.complete(chat(cost, PROMPT), key).await.err().unwrap();
+        assert_eq!(paused.code, "keryx_requests_paused");
+        assert_eq!((requests(&jobs), requests(&jobs.join("refused"))), (0, 1));
+        assert_eq!(spent(directory.path()), 0);
+    }
+    assert!(chain.submitted.lock().unwrap().is_empty());
+    assert!(backend.store.reserved(NETWORK).unwrap().is_empty());
+    // Once the pause is over, the same key sends its request.
+    *backend.paused_until.lock().unwrap() = Some((Instant::now(), PAUSE_CHECK));
+    assert_eq!(backend.complete(chat(cost, PROMPT), "first").await.unwrap().text, ANSWER);
+    assert_eq!(spent(directory.path()), cost);
+    assert!(backend.paused_until.lock().unwrap().is_none());
+
+    // A sent request whose answer was lost is still found during a pause.
+    fs::remove_dir_all(directory.path().join("gateway-answers")).unwrap();
+    *chain.faults.pauses.lock().unwrap() = 1;
+    assert_eq!(backend.complete(chat(cost, PROMPT), "first").await.unwrap().text, ANSWER);
+    assert_eq!(spent(directory.path()), cost);
+
+    // The API's word gives back so much a day, and only on the day it was spent.
+    let day = today();
+    for _ in 0..MAX_REFUNDS + 5 {
+        backend.record_spending(10).unwrap();
+        backend.refund(10, day).unwrap();
+    }
+    assert_eq!(backend.spending().unwrap().refunds, MAX_REFUNDS);
+    assert_eq!(spent(directory.path()), cost + 10 * 6);
+    explorer.abort();
+}
+
+#[tokio::test]
+async fn a_saved_answer_does_not_wait_for_another_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let (backend, _chain, explorer) = faulty_explorer(directory.path(), Faults::default()).await;
+    let cost = backend.models().await.unwrap()[2].cost_sompi;
+    let paid = backend.complete(chat(cost, PROMPT), "chat").await.unwrap();
+    // Another request is being prepared.
+    let _busy = backend.prepare_lock.lock().await;
+    let again = timeout(Duration::from_secs(2), backend.complete(chat(cost, PROMPT), "chat")).await;
+    let again = again.expect("a saved answer waited for the lock").unwrap();
+    assert_eq!(again.receipt.request_transaction_id, paid.receipt.request_transaction_id);
     explorer.abort();
 }

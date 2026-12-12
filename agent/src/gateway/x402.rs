@@ -50,7 +50,8 @@ const MAX_HEADER: usize = 64 * 1024;
 const USDC_DECIMALS: u32 = 6;
 /// x402 extension that carries an identifier chosen by the client for one logical request.
 const PAYMENT_ID: &str = "payment-identifier";
-/// Seconds a payment must outlive the longest wait for an answer, to be collected after it.
+/// Seconds a payment must outlive the preparation of its request and the longest wait for an
+/// answer, to be collected after them.
 const SETTLE_MARGIN: u64 = 30;
 /// Pauses between tries of a settlement whose outcome is not known.
 #[cfg(not(test))]
@@ -218,7 +219,7 @@ impl X402 {
             }),
             "the x402 facilitator and RPC nodes must be https URLs"
         );
-        let validity = wait.as_secs() + SETTLE_MARGIN;
+        let validity = super::native::PREPARE_WAIT.as_secs() + wait.as_secs() + SETTLE_MARGIN;
         // As much again for the client to sign and send.
         let shortest = validity + SETTLE_MARGIN;
         let timeout = settings.max_timeout_seconds.unwrap_or(shortest.max(300));
@@ -477,6 +478,10 @@ impl X402 {
                 return Ok(verified);
             }
             return Err(self.payment_required(tier, url, "The facilitator refused the payment."));
+        }
+        // The check itself takes time.
+        if !made && proof.valid_before.is_some_and(|end| end < super::unix_now() + self.validity) {
+            return Err(self.payment_required(tier, url, "The payment expires too soon. Sign a new one."));
         }
         // EVM addresses are the same in any case; Solana ones are not.
         payment.payer = reply["payer"].as_str().filter(|payer| !payer.is_empty()).map(|payer| {

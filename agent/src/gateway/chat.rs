@@ -130,6 +130,62 @@ pub(super) struct ChatInput {
     pub(super) tools: Option<ToolPlan>,
 }
 
+impl TranscriptMessage {
+    /// What the message says, for the content guard: the values of a tool result in JSON.
+    fn said(&self) -> Zeroizing<String> {
+        if matches!(self.role, Role::Tool | Role::Function)
+            && let Ok(result) = serde_json::from_str::<Value>(&self.content)
+            && !result.is_string()
+        {
+            let mut out = Zeroizing::new(String::new());
+            collect_text(&result, &mut out);
+            return out;
+        }
+        self.content.clone()
+    }
+}
+
+fn push_line(out: &mut String, text: &str) {
+    out.push_str(text);
+    out.push('\n');
+}
+
+/// Every value of `value`, one per line. The name of a field is left out when it is only a name:
+/// `sex` and `children` side by side are the fields of a booking.
+fn collect_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => push_line(out, text),
+        Value::Number(number) => push_line(out, &number.to_string()),
+        Value::Array(items) => items.iter().for_each(|item| collect_text(item, out)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                let name = key.len() <= 40 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.$".contains(&b));
+                let number = value.is_number() || value.as_str().is_some_and(|text| text.trim().parse::<f64>().is_ok());
+                if !name || number {
+                    push_line(out, key);
+                }
+                collect_text(value, out);
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+}
+
+/// Every string and object key of `value`.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                out.push(key.clone());
+                collect_strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ChatRequest {
     pub(super) fn into_input(
         self,
@@ -228,15 +284,13 @@ impl ChatRequest {
             .iter()
             .rposition(|message| matches!(message.role, Role::User))
             .unwrap_or_default();
-        let context: Vec<&str> = setup
+        let context: Vec<Zeroizing<String>> = setup
             .iter()
             .chain(&turns[last_user.saturating_sub(6)..last_user])
-            .map(|message| message.content.as_str())
+            .map(|message| message.said())
             .collect();
+        let context: Vec<&str> = context.iter().map(|text| text.as_str()).collect();
         let question = &turns[last_user].content;
-        if content_guard::is_blocked(question, &context) {
-            return Err(ApiError::content_policy());
-        }
         let previous = turns[..last_user]
             .iter()
             .rfind(|message| matches!(message.role, Role::User))
@@ -279,10 +333,35 @@ impl ChatRequest {
                 transcript.as_str()
             ))
         };
-        if prompt.len() + prompt::DATE_RESERVE > crate::chat_prompt_limit(tier, tokens) {
+        if !crate::chat_prompt_fits(&prompt, tier, tokens, prompt::DATE_RESERVE) {
             return Err(ApiError::invalid(
                 "The formatted conversation exceeds the model context.",
             ));
+        }
+        // Read once the size is known to be bounded: the question with its context, then all that
+        // is sent.
+        let mut all = Zeroizing::new(String::new());
+        for message in &messages {
+            push_line(&mut all, &message.said());
+            for text in [&message.name, &message.tool_call_id].into_iter().flatten() {
+                push_line(&mut all, text);
+            }
+            for call in &message.tool_calls {
+                push_line(&mut all, &call.name);
+                collect_text(&call.arguments, &mut all);
+            }
+        }
+        // A schema lists unrelated fields: each text in it is read alone.
+        let mut described = Vec::new();
+        if let Some(plan) = &tools {
+            let functions = serde_json::to_value(&plan.functions).map_err(|_| ApiError::internal())?;
+            collect_strings(&functions, &mut described);
+        }
+        if content_guard::is_blocked(question, &context)
+            || content_guard::is_blocked_within(&all)
+            || described.iter().any(|text| content_guard::is_blocked_within(text))
+        {
+            return Err(ApiError::content_policy());
         }
         Ok(ChatInput {
             model: self.model,

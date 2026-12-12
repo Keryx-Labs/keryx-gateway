@@ -1,6 +1,6 @@
 use crate::{
     AnswerContent, Config, LocalRequest, RelayStatus, RequestInput, answer_content, decrypt,
-    node::{Broadcast, Node, request_model},
+    node::{Broadcast, ChangeMaturing, Node, request_model},
     relay_body, relay_client, response_status,
     store::{self, Store},
 };
@@ -14,7 +14,7 @@ use keryx_consensus_core::{
     subnets::SUBNETWORK_ID_AI_RESPONSE,
 };
 use keryx_inference::{
-    AiResponsePayload, MIN_AI_REQUEST_PRIORITY_FEE, PrivateRequestSecret, open_response,
+    AiRequestPayload, AiResponsePayload, MIN_AI_REQUEST_PRIORITY_FEE, PrivateRequestSecret, open_response,
 };
 use keryx_rpc_core::RpcHash;
 use reqwest::{Client, Response};
@@ -24,7 +24,8 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Mutex as SyncMutex, PoisonError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::Mutex,
@@ -40,6 +41,17 @@ mod replay;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const BLOCK_POLL: Duration = Duration::from_secs(1);
+/// Pause between two looks at change that is maturing.
+const CHANGE_POLL: Duration = Duration::from_secs(1);
+/// How long new requests are refused without being signed once Keryx takes none. Doubled each time
+/// it still takes none.
+const PAUSE_CHECK: Duration = Duration::from_secs(30);
+const PAUSE_CHECK_MAX: Duration = Duration::from_secs(300);
+/// Paused requests given back per day. That they were not sent is only the API's word: past this,
+/// their cost stays counted.
+const MAX_REFUNDS: u32 = 50;
+/// Most time from a new request to its signature.
+pub(super) const PREPARE_WAIT: Duration = Duration::from_secs(60);
 
 const MODEL_NAMES: &[([u8; 32], &str)] = &[
     (KEV_4B_MODEL_ID, "Kev-4B"),
@@ -61,6 +73,10 @@ pub(super) struct NativeBackend {
     relay: Option<String>,
     client: Client,
     prepare_lock: Mutex<()>,
+    /// Held while the spending counter is read and replaced.
+    spending_lock: SyncMutex<()>,
+    /// Until when no new request is signed, after Keryx said that it takes none, and the pause used.
+    paused_until: SyncMutex<Option<(Instant, Duration)>>,
     wait: Duration,
     data_dir: PathBuf,
     daily_limit: Option<u64>,
@@ -80,6 +96,9 @@ struct Catalog {
 struct Spending {
     day: u64,
     sompi: u64,
+    /// Paused requests whose cost was given back that day.
+    #[serde(default)]
+    refunds: u32,
 }
 
 /// Name under which the request of an idempotency key is saved.
@@ -120,6 +139,8 @@ impl NativeBackend {
             relay,
             client,
             prepare_lock: Mutex::new(()),
+            spending_lock: SyncMutex::default(),
+            paused_until: SyncMutex::default(),
             wait,
             data_dir: config.data_dir,
             daily_limit,
@@ -153,12 +174,27 @@ impl NativeBackend {
             Err(error) => return Err(error.into()),
         };
         let day = today();
-        Ok(if saved.day >= day { saved } else { Spending { day, sompi: 0 } })
+        Ok(if saved.day >= day { saved } else { Spending { day, ..Spending::default() } })
     }
 
     fn record_spending(&self, cost: u64) -> anyhow::Result<()> {
+        self.change_spending(|spending| spending.sompi = spending.sompi.saturating_add(cost))
+    }
+
+    /// Gives back the cost of a request signed on `day` that was never sent.
+    fn refund(&self, cost: u64, day: u64) -> anyhow::Result<()> {
+        self.change_spending(|spending| {
+            if spending.day == day && spending.refunds < MAX_REFUNDS {
+                spending.refunds += 1;
+                spending.sompi = spending.sompi.saturating_sub(cost);
+            }
+        })
+    }
+
+    fn change_spending(&self, change: impl Fn(&mut Spending)) -> anyhow::Result<()> {
+        let _guard = self.spending_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut spending = self.spending()?;
-        spending.sompi = spending.sompi.saturating_add(cost);
+        change(&mut spending);
         // Replaced in one step: a crash never leaves a half-written counter.
         store::replace(&self.spending_path(), &serde_json::to_vec(&spending)?)
     }
@@ -177,15 +213,49 @@ impl NativeBackend {
     /// Broadcasts the request. A new request the network refuses is set aside; an unsettled
     /// outcome is left to the wait for an answer, and to a retry with the same key.
     async fn broadcast(&self, request: &LocalRequest, fresh: bool) -> Result<(), ApiError> {
+        let day = today();
         match self.node.submit(&request.transaction).await {
-            // Kept with its key: a retry sends the same transaction again, at no new cost.
-            Broadcast::Paused => Err(refusal(true)),
+            Broadcast::Paused => {
+                if !fresh {
+                    // It may have been sent before the pause: its answer is still looked for.
+                    return Ok(());
+                }
+                let mut paused = self.paused_until.lock().unwrap_or_else(PoisonError::into_inner);
+                let pause = paused.map_or(PAUSE_CHECK, |(_, last)| (2 * last).min(PAUSE_CHECK_MAX));
+                *paused = Some((Instant::now() + pause, pause));
+                drop(paused);
+                self.set_aside(request)?;
+                self.refund(request.cost_sompi, day).map_err(|_| ApiError::internal())?;
+                Err(refusal(true))
+            }
             Broadcast::Rejected if fresh => {
                 self.set_aside(request)?;
                 Err(refusal(false))
             }
+            Broadcast::Sent => {
+                *self.paused_until.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                Ok(())
+            }
             _ => Ok(()),
         }
+    }
+
+    /// The saved request for this key. It must be the same request.
+    fn saved(&self, key: &str, fingerprint: &str) -> Result<Option<LocalRequest>, ApiError> {
+        let Some(saved) = self.store.prepared(key).map_err(|_| ApiError::internal())? else {
+            return Ok(None);
+        };
+        if saved.prepare_fingerprint.as_deref() != Some(fingerprint) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "idempotency_conflict",
+                "This Idempotency-Key, payment or payment identifier belongs to a different request.",
+            ));
+        }
+        if saved.network != self.network {
+            return Err(ApiError::internal());
+        }
+        Ok(Some(saved))
     }
 
     /// The saved request for this key, or a newly signed one. The flag is true for a new request.
@@ -209,25 +279,13 @@ impl NativeBackend {
         }
         let fingerprint = hex::encode(digest.finalize());
 
-        // The store locks this wallet across processes. This guard serializes input selection and
-        // durable writes within the gateway, while other requests can keep waiting for answers.
-        let _guard = self.prepare_lock.lock().await;
-        if let Some(saved) = self
-            .store
-            .prepared(&key)
-            .map_err(|_| ApiError::internal())?
-        {
-            if saved.prepare_fingerprint.as_deref() != Some(&fingerprint) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "idempotency_conflict",
-                    "This Idempotency-Key, payment or payment identifier belongs to a different request.",
-                ));
-            }
-            if saved.network != self.network {
-                return Err(ApiError::internal());
-            }
+        // Looked up before any lock, so that a saved request never waits for another to be prepared.
+        if let Some(saved) = self.saved(&key, &fingerprint)? {
             return Ok((saved, false));
+        }
+        let paused = *self.paused_until.lock().unwrap_or_else(PoisonError::into_inner);
+        if paused.is_some_and(|(until, _)| Instant::now() < until) {
+            return Err(refusal(true));
         }
 
         let model = self
@@ -249,20 +307,6 @@ impl NativeBackend {
                 "This model exceeds the configured request spending limit.",
             ));
         }
-        let spent = self.spending().map_err(|error| {
-            eprintln!("keryx-gateway: the daily spending counter cannot be read: {error:#}");
-            ApiError::internal()
-        })?;
-        if self
-            .daily_limit
-            .is_some_and(|limit| spent.sompi.saturating_add(model.cost_sompi) > limit)
-        {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "daily_limit_reached",
-                "The configured daily spending limit is reached.",
-            ));
-        }
         if model.eligible_miners == 0 {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -272,19 +316,52 @@ impl NativeBackend {
         }
         let mut model_id = [0; 32];
         hex::decode_to_slice(&model.model_id, &mut model_id).map_err(|_| invalid_reply())?;
-        let reserved = self
-            .store
-            .reserved(&self.network)
-            .map_err(|_| ApiError::internal())?;
         store::prune(&self.data_dir.join("gateway-answers"), store::RETENTION);
         store::prune(&self.data_dir.join("gateway-cursors"), store::RETENTION);
         let web_sources =
             super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await?;
-        let mut request = self.node.prepare(&input, Some(model_id), &reserved).await.map_err(|error| {
-            // The operator's log says why; the client gets the generic refusal.
-            eprintln!("keryx-gateway: request preparation failed: {error:#}");
-            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "preparation_failed", "The wallet could not prepare the request. Check the trusted node, provider availability, and wallet funding.")
-        })?;
+        // The store locks this wallet across processes. This guard serializes input selection and
+        // durable writes within the gateway. It is let go while change matures.
+        let (_guard, mut request) = loop {
+            let guard = self.prepare_lock.lock().await;
+            if let Some(saved) = self.saved(&key, &fingerprint)? {
+                return Ok((saved, false));
+            }
+            let spent = self.spending().map_err(|error| {
+                eprintln!("keryx-gateway: the daily spending counter cannot be read: {error:#}");
+                ApiError::internal()
+            })?;
+            if self
+                .daily_limit
+                .is_some_and(|limit| spent.sompi.saturating_add(model.cost_sompi) > limit)
+            {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "daily_limit_reached",
+                    "The configured daily spending limit is reached.",
+                ));
+            }
+            let reserved = self
+                .store
+                .reserved(&self.network)
+                .map_err(|_| ApiError::internal())?;
+            match self.node.prepare(&input, Some(model_id), &reserved, false).await {
+                Ok(request) => break (guard, request),
+                Err(error) if error.downcast_ref::<ChangeMaturing>().is_some() => {
+                    drop(guard);
+                    sleep(CHANGE_POLL).await;
+                }
+                Err(error) => {
+                    // The operator's log says why; the client gets the generic refusal.
+                    eprintln!("keryx-gateway: request preparation failed: {error:#}");
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "preparation_failed",
+                        "The wallet could not prepare the request. Check the trusted node, provider availability, and wallet funding.",
+                    ));
+                }
+            }
+        };
         request.prepare_key = Some(key);
         request.prepare_fingerprint = Some(fingerprint);
         request.web_sources = web_sources;
@@ -557,7 +634,17 @@ impl Backend for NativeBackend {
     ) -> Result<Completion, ApiError> {
         // Number of options a decision must score: an answer of another shape is not this one's.
         let options = input.decision.as_ref().map(|decision| decision.options.len());
-        let (request, fresh) = self.signed_request(input, idempotency_key).await?;
+        // Safe to stop at any wait: there is none between the counting of a request and its saving.
+        let (request, fresh) = timeout(PREPARE_WAIT, self.signed_request(input, idempotency_key))
+            .await
+            .unwrap_or_else(|_| {
+                eprintln!("keryx-gateway: a request was not prepared in time");
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "preparation_timeout",
+                    "The request could not be prepared in time. Nothing was sent; retry shortly.",
+                ))
+            })?;
         let id = request.transaction_id.to_string();
         let saved = self.answer_path(&request);
         if let Some(done) = fs::read(&saved)
@@ -632,12 +719,14 @@ fn completion(
     response_transaction_id: Option<String>,
     accepting_block: String,
 ) -> Result<Completion, ApiError> {
-    let (text, decision) = match content {
-        AnswerContent::Chat { text } => (text, None),
-        AnswerContent::Decision { decision } => (String::new(), Some(decision)),
+    let (text, tokens, decision) = match content {
+        AnswerContent::Chat { text, tokens } => (text, tokens, None),
+        AnswerContent::Decision { decision } => (String::new(), None, Some(decision)),
     };
+    let payload = AiRequestPayload::deserialize(&request.transaction.payload).ok_or_else(ApiError::internal)?;
     Ok(Completion {
         sources: request.web_sources.clone(),
+        truncated: tokens.is_some_and(|tokens| tokens >= payload.max_tokens),
         text,
         decision,
         receipt: Receipt {

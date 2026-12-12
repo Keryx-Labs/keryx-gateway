@@ -75,6 +75,9 @@ struct Receipt {
 #[derive(Serialize, Deserialize)]
 struct Completion {
     text: String,
+    /// The answer stopped at the token limit.
+    #[serde(default)]
+    truncated: bool,
     decision: Option<DecisionResult>,
     receipt: Receipt,
     sources: Option<Vec<WebSource>>,
@@ -86,6 +89,8 @@ struct Gateway<B> {
     max_cost: u64,
     web: web::Mode,
     in_flight: Semaphore,
+    /// Requests without a key read at the same time: it takes CPU time, and comes before any payment.
+    reading: Arc<Semaphore>,
     /// Set when requests without the API key may be paid with x402.
     x402: Option<x402::X402>,
 }
@@ -112,6 +117,7 @@ impl<B: Backend> Gateway<B> {
             max_cost,
             web,
             in_flight: Semaphore::new(4),
+            reading: Arc::new(Semaphore::new(2)),
             x402,
         });
         Router::new()
@@ -141,6 +147,25 @@ impl<B: Backend> Gateway<B> {
         self.authenticate(headers).map(|()| Access::Key)
     }
 
+    /// Reads a request away from the threads that serve connections. The turn of a client without a
+    /// key is kept until its request is read, even if the client goes away.
+    async fn read<T: Send + 'static>(
+        &self,
+        access: &Access,
+        work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let turn = match access {
+            Access::Key => None,
+            Access::Pay => Some(self.reading.clone().acquire_owned().await.map_err(|_| ApiError::internal())?),
+        };
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        })
+        .await
+        .map_err(|_| ApiError::internal())?
+    }
+
     /// Verifies an x402 payment for `input` when the request is paid that way, and returns the
     /// idempotency key of the Keryx request: the payment's own for x402, else the header's.
     async fn admit(
@@ -152,6 +177,11 @@ impl<B: Backend> Gateway<B> {
     ) -> Result<(String, Option<x402::Verified>), ApiError> {
         match (access, &self.x402) {
             (Access::Pay, Some(x402)) => {
+                if !prompt::surely_fits(input) {
+                    return Err(ApiError::invalid(
+                        "The conversation is too long to be paid per request. Shorten it or lower max_tokens.",
+                    ));
+                }
                 let url = x402::resource_url(headers, path);
                 let keeps = |key: &str| self.backend.keeps(key);
                 let verified = x402.verify(headers, input.tier(), &url, keeps).await?;
@@ -283,7 +313,10 @@ async fn chat_completion<B: Backend>(
         input,
         stream,
         tools,
-    } = request.into_input(gateway.max_cost, gateway.web)?;
+    } = {
+        let (max_cost, web) = (gateway.max_cost, gateway.web);
+        gateway.read(&access, move || request.into_input(max_cost, web)).await?
+    };
     let (key, verified) = gateway
         .admit(&access, &headers, &input, "/v1/chat/completions")
         .await?;
@@ -340,7 +373,8 @@ async fn answer_chat<B: Backend>(
             } else {
                 completion.text.clone()
             };
-            (json!({ "role": "assistant", "content": text }), "stop")
+            let finish = if completion.truncated { "length" } else { "stop" };
+            (json!({ "role": "assistant", "content": text }), finish)
         }
     };
     let mut keryx = json!(completion.receipt);
@@ -409,7 +443,9 @@ async fn decide<B: Backend>(
             "Expected a JSON decision with a type, a state and options.",
         )
     })?;
-    let decide::DecideInput { model, input } = request.into_input(gateway.max_cost)?;
+    let max_cost = gateway.max_cost;
+    let decide::DecideInput { model, input } =
+        gateway.read(&access, move || request.into_input(max_cost)).await?;
     let (key, verified) = gateway.admit(&access, &headers, &input, "/v1/decide").await?;
     to_the_end(
         verified.is_some(),
@@ -472,9 +508,9 @@ fn citations(text: &str, sources: &[WebSource]) -> Vec<serde_json::Value> {
         let Some(len) = text[at + 1..].find(']') else {
             continue;
         };
-        let Some(source) = text[at + 1..at + 1 + len]
-            .parse::<usize>()
-            .ok()
+        let Some(source) = Some(&text[at + 1..at + 1 + len])
+            .filter(|number| number.bytes().all(|digit| digit.is_ascii_digit()))
+            .and_then(|number| number.parse::<usize>().ok())
             .filter(|_| len <= 2)
             .and_then(|n| n.checked_sub(1))
             .and_then(|n| sources.get(n))

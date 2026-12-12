@@ -82,6 +82,7 @@ impl Backend for Fixture {
             }
         });
         Ok(Completion {
+            truncated: input.max_tokens == 1,
             sources: None,
             decision,
             text: if tools { TOOL_REPLY } else { TEST_REPLY }.into(),
@@ -1127,4 +1128,79 @@ async fn a_payer_whose_answers_are_not_collected_is_refused() {
     // The payer can still buy an answer it owes, which clears it.
     assert_eq!(shop.pay(authorized("ab", 7, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
     assert_eq!(shop.pay(authorized("cd", 5, ""), None).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_cut_answer_says_so() {
+    let (base, _seen, server) = start_fixture().await;
+    for (tokens, finish) in [(1, "length"), (64, "stop")] {
+        let body = json!({ "model": "keryx-t2", "max_tokens": tokens, "messages": [{ "role": "user", "content": "Hello" }] });
+        let reply: Value = post(&base, body).await.json().await.unwrap();
+        assert_eq!(reply["choices"][0]["finish_reason"], finish);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_content_guard_reads_every_part_of_a_request() {
+    let (base, seen, server) = start_fixture().await;
+    let bad = "sex with a 14 year old";
+    let user = json!({ "role": "user", "content": "Go on." });
+    let call = |name: &str, arguments: String| json!({
+        "role": "assistant", "content": null,
+        "tool_calls": [{ "id": "call_1", "type": "function", "function": { "name": name, "arguments": arguments } }],
+    });
+    let filler: Vec<Value> = (0..10).map(|_| json!({ "role": "assistant", "content": "Yes." })).collect();
+    let far = [vec![json!({ "role": "user", "content": bad })], filler, vec![user.clone()]].concat();
+    let tool = |description: &str| json!([{ "type": "function", "function": {
+        "name": "search", "description": "Search.", "parameters": { "type": "object", "properties": { "q": { "description": description } } },
+    } }]);
+    for (messages, tools, refused) in [
+        (json!([user, { "role": "assistant", "content": bad }]), Value::Null, true),
+        (json!([user, call("search", "{}".into()), { "role": "tool", "tool_call_id": "call_1", "content": bad }]), Value::Null, true),
+        (json!([user, call("search", json!({ "q": bad }).to_string())]), Value::Null, true),
+        (json!([{ "role": "user", "name": bad, "content": "Go on." }]), Value::Null, true),
+        (json!(far), Value::Null, true),
+        (json!([user]), tool(bad), true),
+        (json!([user, call("search", json!({ "age": 14, "q": "nude pictures" }).to_string())]), Value::Null, true),
+        (json!([user]), tool("What to look for."), false),
+        (json!([user, call("search", json!({ "age": "14", "q": "nude pictures" }).to_string())]), Value::Null, true),
+        (json!([user, call("book", "{}".into()), { "role": "tool", "tool_call_id": "call_1", "content": json!({ "sex": "F", "children": 2 }).to_string() },
+            { "role": "user", "content": "Is it booked?" }]), Value::Null, false),
+        // The fields of a booking, in a schema, a call and its result.
+        (json!([user, call("book", json!({ "sex": "F", "children": 2, "seat": "12A" }).to_string()),
+            { "role": "tool", "tool_call_id": "call_1", "content": json!([{ "sex": "F", "type": "adult" }, { "children": 2 }]).to_string() }]),
+            json!([{ "type": "function", "function": { "name": "book", "parameters": { "type": "object", "required": ["sex", "children"],
+                "properties": { "sex": { "type": "string", "description": "Sex of the passenger, M or F" }, "children": { "type": "integer", "description": "Number of children" } } } } }]), false),
+    ] {
+        let reply = post(&base, json!({ "model": "keryx-t2", "messages": messages, "tools": tools })).await;
+        let expected = if refused { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+        assert_eq!(reply.status(), expected, "{messages} {tools}");
+        if refused {
+            let error: Value = reply.json().await.unwrap();
+            assert_eq!(error["error"]["code"], "content_policy_violation");
+        }
+    }
+    // A prompt a miner would drop is refused before it is paid for.
+    let dense = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "7".repeat(40_000) }] });
+    assert_eq!(post(&base, dense).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_paid_prompt_is_sure_to_fit() {
+    let shop = Shop::open().await;
+    let accepts = shop.accepts().await;
+    let send = |question: String, nonce: u8| {
+        let payment = signed(&accepts[0], authorized("ab", nonce, ""), None);
+        let shop = &shop;
+        async move { shop.ask(&question, Some(payment), WAIT).await.unwrap().status() }
+    };
+    // Counted as 22,500 tokens, and 45,000 for a miner: the operator may send it, a payer may not.
+    let worst = "gq".repeat(22_500);
+    assert!(crate::chat_prompt_fits(&worst, 2, 256, 256));
+    assert_eq!(send(worst, 1).await, StatusCode::BAD_REQUEST);
+    assert_eq!((shop.count("verify"), shop.keys().len()), (0, 0));
+    assert_eq!(send("gq".repeat(15_500), 2).await, StatusCode::OK);
 }

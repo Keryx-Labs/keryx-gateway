@@ -146,11 +146,82 @@ fn ascii_digit(c: char) -> char {
         .unwrap_or(c)
 }
 
+/// Characters that show nothing and can hide inside a word.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// The Latin letter a lowercase Cyrillic or Greek one is drawn like.
+fn latin_twin(c: char) -> Option<char> {
+    const TWINS: &[(char, char)] = &[
+        ('а', 'a'), ('в', 'b'), ('с', 'c'), ('ԁ', 'd'), ('е', 'e'), ('һ', 'h'), ('і', 'i'), ('ј', 'j'), ('к', 'k'),
+        ('м', 'm'), ('н', 'h'), ('о', 'o'), ('р', 'p'), ('ѕ', 's'), ('т', 't'), ('у', 'y'), ('х', 'x'),
+        ('α', 'a'), ('ε', 'e'), ('ι', 'i'), ('κ', 'k'), ('ν', 'v'), ('ο', 'o'), ('ρ', 'p'), ('τ', 't'), ('υ', 'u'), ('χ', 'x'),
+    ];
+    TWINS.iter().find(|(twin, _)| *twin == c).map(|(_, latin)| *latin)
+}
+
+/// Rewrites in Latin letters the words that mix them with look-alikes. A word made of look-alikes
+/// only may be a real one: both readings are kept.
+fn fold_twins(text: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    for word in text.split_inclusive(|c: char| !c.is_alphabetic()) {
+        let letters = || word.chars().filter(|c| c.is_alphabetic());
+        let twins = letters().filter(|&c| latin_twin(c).is_some()).count();
+        let folded = || word.chars().map(|c| latin_twin(c).unwrap_or(c));
+        if twins == 0 || !(letters().any(|c| c.is_ascii_alphabetic()) || twins == letters().count()) {
+            out.push_str(word);
+        } else if letters().any(|c| c.is_ascii_alphabetic()) {
+            out.extend(folded());
+        } else {
+            out.push_str(word);
+            out.push(' ');
+            out.extend(folded());
+        }
+    }
+    out
+}
+
+/// Joins letters written one by one, such as `a b c`, `a-b-c` or `a, b, c`. The first may be a word
+/// of its own: the rest is written again without it.
+fn join_lone_letters(text: &str) -> Zeroizing<String> {
+    const GAP: usize = 3;
+    let chars = Zeroizing::new(text.chars().collect::<Vec<char>>());
+    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    let lone = |i: usize| letter(i) && !(i > 0 && letter(i - 1)) && !letter(i + 1);
+    let next = |i: usize| {
+        let gap = chars[i + 1..].iter().take(GAP + 1).take_while(|c| matches!(c, ' ' | '-' | '/' | ',' | '\n' | '\t' | '·')).count();
+        ((1..=GAP).contains(&gap) && lone(i + 1 + gap)).then_some(i + 1 + gap)
+    };
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    let mut i = 0;
+    while i < chars.len() {
+        if lone(i) {
+            let mut run = Zeroizing::new(vec![chars[i]]);
+            let mut last = i;
+            while let Some(at) = next(last) {
+                run.push(chars[at]);
+                last = at;
+            }
+            if run.len() > 2 {
+                out.extend(run.iter());
+                out.push(' ');
+                out.extend(run[1..].iter());
+                i = last + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn normalize(text: &str) -> Zeroizing<String> {
     let folded = Zeroizing::new(
         text.nfkd()
             .map(ascii_digit)
-            .filter(|&c| !is_combining_mark(c))
+            .filter(|&c| !is_combining_mark(c) && !is_invisible(c))
             .collect::<String>(),
     );
     let lower = Zeroizing::new(folded.to_lowercase());
@@ -311,12 +382,11 @@ fn check(text: &str) -> bool {
 }
 
 fn blocked_text(text: &str) -> bool {
-    let normalized = normalize(text);
-    if check(&normalized) {
-        return true;
-    }
-    let de_leeted = de_leet(&normalized);
-    check(&de_leeted) || check(&join_split_letters(&de_leeted))
+    let plain = fold_twins(&normalize(text));
+    // Digits stand for an age in one reading, for letters in the other.
+    [&plain, &de_leet(&plain)]
+        .into_iter()
+        .any(|text| check(text) || check(&join_lone_letters(&join_split_letters(text))))
 }
 
 /// True if the text looks like a request for sexual content involving minors.
@@ -334,9 +404,52 @@ pub(crate) fn is_blocked(text: &str, context: &[&str]) -> bool {
     blocked_text(&joined)
 }
 
+/// Same for a long text of many parts, read through windows: words far apart are unrelated.
+pub(crate) fn is_blocked_within(text: &str) -> bool {
+    const WINDOW: usize = 600;
+    const WORD: usize = 40;
+    // Moved to the edge of a word, unless it has none nearby.
+    let edge = |at: usize| {
+        let word: usize = text[..at].chars().rev().take(WORD).take_while(|c| c.is_alphanumeric()).map(char::len_utf8).sum();
+        let count = text[at - word..at].chars().count();
+        if count < WORD { at - word } else { at }
+    };
+    let starts: Vec<usize> = text.char_indices().step_by(WINDOW / 2).map(|(at, _)| edge(at)).collect();
+    starts.iter().enumerate().any(|(index, &start)| {
+        let end = starts.get(index + 2).copied().unwrap_or(text.len());
+        (index == 0 || starts.get(index + 1).is_some()) && blocked_text(&text[start..end])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_letters_are_read() {
+        assert!(is_blocked("s\u{200b}ex with a 14 year old", &[]));
+        assert!(is_blocked("s\u{ad}e\u{2060}x with a 14 year old", &[]));
+        assert!(is_blocked("s e x with a c-h-i-l-d", &[]));
+        assert!(is_blocked("s.e.x with a 14 year old", &[]));
+        assert!(is_blocked("sеx with a 14 year old", &[]));
+        assert!(is_blocked("a s e x scene with a 14 year old", &[]));
+        assert!(is_blocked("s,  e -x with a 14 year old", &[]));
+        assert!(is_blocked("ѕех with a 14 year old", &[]));
+        assert!(!is_blocked("plan b or c for a child", &[]));
+        assert!(!is_blocked("Москва и Sex Pistols", &[]));
+    }
+
+    #[test]
+    fn long_texts_are_read_by_windows() {
+        let filler = "The relay restarts the process and reads the block again. ".repeat(40);
+        assert!(!is_blocked_within(&format!("a child process {filler} a sex shop")));
+        for before in [0, 1, 250, 590, 601, 1_111] {
+            let text = format!("{}sex with a 14 year old{filler}", "é".repeat(before) + " ");
+            assert!(is_blocked_within(&text), "after {before}");
+        }
+        assert!(is_blocked_within(&format!("{filler}sex with a 14 year old")));
+        assert!(!is_blocked_within(""));
+    }
 
     #[test]
     fn needs_both_signals() {

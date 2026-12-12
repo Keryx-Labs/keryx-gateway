@@ -79,13 +79,13 @@ Costs are set by the network. As a reference, on mainnet in December 2026 a tier
 
 ### Tool calling
 
-Tool calling follows the OpenAI format: `tools`, `tool_choice` (`auto`, `none`, `required` or a named function), `parallel_tool_calls`, assistant `tool_calls` and `tool` messages, and the older `functions` and `function_call`. The model is asked to reply with a JSON tool call, and the gateway returns it as `tool_calls` with `finish_reason: "tool_calls"`. An answer that names an unknown tool, or is not valid JSON, comes back as plain text.
+Tool calling follows the OpenAI format: `tools`, `tool_choice` (`auto`, `none`, `required` or a named function), `parallel_tool_calls`, assistant `tool_calls` and `tool` messages, and the older `functions` and `function_call`. The model is asked to reply with a JSON tool call, and the gateway returns it as `tool_calls` with `finish_reason: "tool_calls"`. An answer that names an unknown tool, or is not valid JSON, comes back as plain text. So does a tool call quoted in the middle of an answer. An answer stopped by the token limit has `finish_reason: "length"`.
 
 Each step of a tool loop is a separate paid request.
 
 ### Web search
 
-`KERYX_GATEWAY_WEB` attaches web search results to the prompt: `off` (default), `auto` (only messages that need current information) or `on` (every message). A request that carries `web_search_options` always searches. The sources come back as `url_citation` annotations and in `keryx.web_sources`.
+`KERYX_GATEWAY_WEB` attaches web search results to the prompt: `off` (default), `auto` (only messages that need current information) or `on` (every message). A request that carries `web_search_options` always searches. Results are given to the model as untrusted text, but a model can still be misled by a page: check tool calls that follow a search. The sources come back as `url_citation` annotations and in `keryx.web_sources`.
 
 The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`). The query is built from the last user message, and for a short message it is the whole message: do not ask for a search on text that must stay private. Without a search, nothing leaves the machine in clear. When a request asks for a search and the search returns nothing, the gateway answers `503 web_search_unavailable` before anything is paid.
 
@@ -138,7 +138,7 @@ Every successful answer carries a `keryx` object.
 - **Per-request cap.** A model that costs more than `KERYX_GATEWAY_MAX_COST_SOMPI` is refused with `402 spending_limit`.
 - **Daily cap.** Once `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` would be exceeded for the UTC day, requests are refused with `429 daily_limit_reached`.
 - **Refused before payment.** A wrong token, an unknown model, a malformed request or a cap that would be exceeded costs nothing.
-- **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request. A new request the network refuses is set aside: its inputs are free again, and its cost stays counted for the day. When Keryx pauses requests, the gateway answers `503 keryx_requests_paused`; retrying with the same key later sends the same request, at no new cost. Saved requests and answers are kept for at least 48 hours, then removed the next time a request is signed.
+- **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request. A new request the network refuses is set aside: its inputs are free again, and its cost stays counted for the day. When Keryx pauses requests, the gateway answers `503 keryx_requests_paused`: nothing is spent, and the same key can be used again later. Saved requests and answers are kept for at least 48 hours, then removed the next time a request is signed.
 
 The gateway handles the requests of one agent. It prepares one request at a time from its wallet; calls sent at the same moment can be refused with `429 gateway_busy` or `422 preparation_failed`, and can be sent again.
 
@@ -165,11 +165,11 @@ Payments are verified and settled by a facilitator, [PayAI](https://facilitator.
 | `prices_usd` | Price of one request per model, in USD. A model left out cannot be paid for. |
 | `pay_to` | Where USDC is received. Give `base`, `solana` or both; each given network is offered to agents. |
 | `facilitator` | Optional. Another x402 facilitator URL. |
-| `max_timeout_seconds` | Optional, default 300, or more when `KERYX_GATEWAY_WAIT_SECONDS` is above 240. How long a signed payment stays valid. At least the wait plus 60 seconds. |
+| `max_timeout_seconds` | Optional, default 300, or more when `KERYX_GATEWAY_WAIT_SECONDS` is above 180. How long a signed payment stays valid. At least the wait plus 120 seconds. |
 | `rpc` | Optional. The JSON-RPC nodes used for that check, as `base` and `solana` URLs. Free public nodes by default; they limit requests, so set your own for real traffic. |
 | `testnet` | Optional. `true` uses Base Sepolia and Solana devnet, for tests with free test USDC. |
 
-`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
+`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request. A conversation paid this way is limited to one byte per token of the model's context, about 32 KB, so that it can never be too long for the miners once the gateway has paid for it. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
 
 If the facilitator does not say clearly whether it collected a payment, the gateway looks the payment up on Base or Solana. It collects another payment for the same request only once the first is known to be lost. Until then it answers `502 settlement_unconfirmed`, and the agent can retry.
 
