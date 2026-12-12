@@ -146,6 +146,8 @@ The gateway handles the requests of one agent. It prepares one request at a time
 
 A gateway can also sell its requests to agents that hold no KRX. With x402 enabled, a request sent without the API key is answered with `402 Payment Required` and the price in USDC, on Base and on Solana. The agent signs a USDC payment and sends the request again with it; any x402 client library does this on its own. The gateway checks the payment, pays the Keryx request from its own wallet, and collects the USDC only once the answer is ready: a request that fails is never charged. Retrying with the same payment returns the same answer and is not charged twice. The operator's API key keeps working without payment.
 
+If the connection drops, an agent may not know whether it paid, and its x402 client signs a new payment when it tries again. To make that retry safe, the gateway supports the x402 [`payment-identifier`](https://docs.x402.org/extensions/payment-identifier) extension: the agent picks one identifier per request and sends it with every attempt. The same identifier from the same payer returns the saved answer, and the new payment is not collected. The same identifier with a different request is refused with `409 idempotency_conflict`. Identifiers are kept for 48 hours. Without one, a retry signed as a new payment is a new purchase.
+
 Payments are verified and settled by a facilitator, [PayAI](https://facilitator.payai.network) by default, which needs no account and pays the network fees. Set `KERYX_GATEWAY_X402_CONFIG` to a JSON file:
 
 ```json

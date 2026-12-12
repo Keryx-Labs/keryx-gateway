@@ -215,7 +215,7 @@ impl NativeBackend {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "idempotency_conflict",
-                    "This Idempotency-Key belongs to a different request.",
+                    "This Idempotency-Key, payment or payment identifier belongs to a different request.",
                 ));
             }
             if saved.network != self.network {
@@ -684,7 +684,7 @@ fn node_error(error: anyhow::Error) -> ApiError {
         return ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "keryx_timeout",
-            "The trusted Keryx node did not answer in time; it may be overloaded. Retry with the same Idempotency-Key or the same x402 payment so the request is not paid twice.",
+            "The trusted Keryx node did not answer in time; it may be overloaded. Retry with the same Idempotency-Key or the same x402 payment or payment identifier so the request is not paid twice.",
         );
     }
     node_unavailable()

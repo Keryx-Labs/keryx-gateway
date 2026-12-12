@@ -43,6 +43,15 @@ pub(crate) fn prune(dir: &Path, keep: Duration) {
     }
 }
 
+/// Text of a file still within its retention.
+pub(crate) fn fresh(path: &Path) -> Option<String> {
+    // A clock set back leaves no age: the file still counts.
+    if age(path).is_some_and(|age| age > RETENTION) {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 pub(crate) struct Wallet {
     pub key: Zeroizing<[u8; 32]>,
     pub address: Address,

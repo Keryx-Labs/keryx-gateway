@@ -604,6 +604,8 @@ async fn refuses_invalid_decisions_before_preparation() {
 }
 
 /// A facilitator that accepts any payment whose payload says `"valid": true`, and counts calls.
+/// With `"settle": "slow"` it settles after a pause; with `"lost"` its first settlement gets no
+/// readable reply, and the next ones are refused as already collected.
 async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
     use axum::routing::{get, post};
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -613,10 +615,21 @@ async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
             assert_eq!(body["x402Version"], 2);
             let valid = body["paymentPayload"]["payload"]["valid"] == true;
             let network = body["paymentRequirements"]["network"].clone();
-            Json(match kind {
-                "verify" => json!({ "isValid": valid, "payer": "0xpayer" }),
-                _ => json!({ "success": valid, "transaction": "0xsettled", "network": network, "payer": "0xpayer" }),
-            })
+            let payment = &body["paymentPayload"]["payload"];
+            let payer = payment["payer"].as_str().unwrap_or("0xpayer");
+            if kind == "verify" {
+                return Json(json!({ "isValid": valid, "payer": payer }));
+            }
+            let settled = calls.lock().unwrap().iter().filter(|call| *call == "settle").count();
+            match payment["settle"].as_str() {
+                Some("slow") => tokio::time::sleep(Duration::from_millis(400)).await,
+                Some("lost") if settled == 1 => return Json(json!({ "error": "timeout" })),
+                Some("lost") => return Json(json!({ "success": false, "errorReason": "nonce already used" })),
+                _ => {}
+            }
+            Json(json!({
+                "success": valid, "transaction": format!("0xsettled{}", payment["nonce"]), "network": network, "payer": payer,
+            }))
         })
     };
     let app = Router::new()
@@ -637,9 +650,8 @@ async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
     (base, calls)
 }
 
-#[tokio::test]
-async fn x402_charges_after_the_answer_and_only_once() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+/// A gateway that sells its requests through a mock facilitator, whose calls are recorded.
+async fn start_x402() -> (String, Observed, Arc<Mutex<Vec<String>>>, tempfile::TempDir, tokio::task::JoinHandle<()>) {
     let (facilitator, calls) = mock_facilitator().await;
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("x402.json");
@@ -667,6 +679,13 @@ async fn x402_charges_after_the_answer_and_only_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, seen, calls, directory, server)
+}
+
+#[tokio::test]
+async fn x402_charges_after_the_answer_and_only_once() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (base, seen, calls, _directory, server) = start_x402().await;
     let client = crate::relay_client().unwrap();
     let chat = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] });
     let send = |signature: Option<String>, auth: Option<&str>| {
@@ -693,6 +712,7 @@ async fn x402_charges_after_the_answer_and_only_once() {
     assert_eq!(required["x402Version"], 2);
     assert_eq!(required["resource"]["url"], format!("{base}/chat/completions"));
     assert_eq!(accepts.len(), 2);
+    assert_eq!(required["extensions"]["payment-identifier"]["info"], json!({ "required": false }));
     assert!(accepts.iter().all(|a| a["amount"] == "50000" && a["scheme"] == "exact"));
     assert_eq!(accepts[0]["network"], "eip155:84532");
     assert_eq!(accepts[1]["extra"]["feePayer"], "2wKupLR9q6wXYppw8Gr2NvWxKBUqm4PPJKkQfoxHDBg4");
@@ -735,5 +755,120 @@ async fn x402_charges_after_the_answer_and_only_once() {
     assert_eq!(send(None, Some(TEST_KEY)).await.unwrap().status(), StatusCode::OK);
     assert_eq!(send(None, Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     assert_eq!(calls.lock().unwrap().len(), 3);
+    server.abort();
+}
+
+const PAYMENT_ID: &str = "pay_7d5d747be160e280504c099d984bcfe0";
+
+/// Sends the same question with a payment made of `payment`, under an optional identifier.
+async fn pay_x402(base: &str, payment: Value, id: Option<&str>) -> reqwest::Result<reqwest::Response> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let client = crate::relay_client().unwrap();
+    let chat = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] });
+    let send = |signature: Option<String>| {
+        let mut request = client
+            .post(format!("{base}/chat/completions"))
+            .timeout(Duration::from_millis(if payment["settle"] == "slow" { 200 } else { 5000 }))
+            .json(&chat);
+        if let Some(signature) = signature {
+            request = request.header("PAYMENT-SIGNATURE", signature);
+        }
+        request.send()
+    };
+    let unpaid = send(None).await?;
+    let required: Value =
+        serde_json::from_slice(&STANDARD.decode(&unpaid.headers()["payment-required"]).unwrap()).unwrap();
+    let mut payload = json!({ "x402Version": 2, "accepted": required["accepts"][0], "payload": payment });
+    if let Some(id) = id {
+        payload["extensions"] = json!({ "payment-identifier": { "info": { "required": false, "id": id } } });
+    }
+    send(Some(STANDARD.encode(payload.to_string()))).await
+}
+
+fn count(calls: &Mutex<Vec<String>>, kind: &str) -> usize {
+    calls.lock().unwrap().iter().filter(|call| *call == kind).count()
+}
+
+#[tokio::test]
+async fn a_payment_identifier_makes_a_newly_signed_retry_free() {
+    let (base, seen, calls, _directory, server) = start_x402().await;
+    let key = |index: usize| seen.lock().unwrap()[index].3.clone();
+    let last = || seen.lock().unwrap().last().unwrap().3.clone();
+    let first = pay_x402(&base, json!({ "valid": true, "nonce": 1, "payer": "0xABCD" }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let receipt = first.headers()["payment-response"].clone();
+
+    // A new payment under the same identifier is checked but not collected.
+    let retry = pay_x402(&base, json!({ "valid": true, "nonce": 2, "payer": "0xabcd" }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(retry.headers()["payment-response"], receipt);
+    assert_eq!((count(&calls, "verify"), count(&calls, "settle")), (2, 1));
+    assert_eq!(key(0), key(1));
+
+    // A payment that is not valid does not open another payer's answer.
+    let forged = pay_x402(&base, json!({ "valid": false, "nonce": 3, "payer": "0xabcd" }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(forged.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // A collected payment buys nothing more under another identifier, or under none.
+    for id in [Some("pay_another_identifier"), None] {
+        let spent = pay_x402(&base, json!({ "valid": true, "nonce": 1, "payer": "0xABCD" }), id).await.unwrap();
+        assert_eq!(spent.status(), StatusCode::OK);
+        assert_eq!(last(), key(0));
+    }
+    assert_eq!(count(&calls, "settle"), 1);
+
+    // Another payer, another identifier or no identifier is another purchase.
+    for (nonce, payer, id) in [
+        (4, "0xother", Some(PAYMENT_ID)),
+        (5, "0xabcd", Some("pay_another_identifier")),
+        (6, "0xabcd", None),
+    ] {
+        let other = pay_x402(&base, json!({ "valid": true, "nonce": nonce, "payer": payer }), id).await.unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+        assert_ne!(last(), key(0));
+    }
+    assert_eq!(count(&calls, "settle"), 4);
+
+    let invalid = pay_x402(&base, json!({ "valid": true, "nonce": 7 }), Some("short")).await.unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_settlement_is_charged_once() {
+    let (base, _seen, calls, _directory, server) = start_x402().await;
+    let dropped = pay_x402(&base, json!({ "valid": true, "nonce": 1, "settle": "slow" }), Some(PAYMENT_ID)).await;
+    assert!(dropped.unwrap_err().is_timeout());
+    assert_eq!(count(&calls, "settle"), 1);
+    // Both retries arrive while the first settlement is still running.
+    let (a, b) = tokio::join!(
+        pay_x402(&base, json!({ "valid": true, "nonce": 2 }), Some(PAYMENT_ID)),
+        pay_x402(&base, json!({ "valid": true, "nonce": 3 }), Some(PAYMENT_ID)),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(a.headers()["payment-response"], b.headers()["payment-response"]);
+    assert_eq!(count(&calls, "settle"), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unconfirmed_settlement_is_never_replaced_by_a_new_payment() {
+    let (base, _seen, calls, directory, server) = start_x402().await;
+    let lost = pay_x402(&base, json!({ "valid": true, "nonce": 1, "settle": "lost" }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(lost.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(lost.json::<Value>().await.unwrap()["error"]["code"], "settlement_unconfirmed");
+    assert_eq!(fs::read_dir(directory.path().join("x402-settling")).unwrap().count(), 1);
+
+    // The first payment is tried again, not the new one: the mock would accept the new one.
+    let retry = pay_x402(&base, json!({ "valid": true, "nonce": 2 }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert!(!retry.headers().contains_key("payment-response"));
+    assert_eq!(count(&calls, "settle"), 2);
+    assert_eq!(fs::read_dir(directory.path().join("x402-settling")).unwrap().count(), 0);
+
+    let again = pay_x402(&base, json!({ "valid": true, "nonce": 3 }), Some(PAYMENT_ID)).await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(count(&calls, "settle"), 2);
     server.abort();
 }
