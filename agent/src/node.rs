@@ -323,7 +323,7 @@ impl Node {
             "no eligible miner currently serves this model"
         );
         let selected = match self
-            .select_inputs(daa, reserved, reward + fee + MIN_CHANGE)
+            .select_inputs_when_mature(daa, reserved, reward + fee + MIN_CHANGE)
             .await
         {
             Ok(selected) => selected,
@@ -452,6 +452,28 @@ impl Node {
         call(self.rpc()?.get_blocks(Some(low), true, true)).await
     }
 
+    /// `select_inputs`, waiting up to `CHANGE_WAIT` for fresh change to become spendable.
+    async fn select_inputs_when_mature(
+        &self,
+        mut virtual_daa_score: u64,
+        reserved: &Outpoints,
+        required: u64,
+    ) -> Result<Vec<RpcUtxosByAddressesEntry>> {
+        let deadline = std::time::Instant::now() + CHANGE_WAIT;
+        loop {
+            match self.select_inputs(virtual_daa_score, reserved, required).await {
+                Err(error)
+                    if error.downcast_ref::<ChangeMaturing>().is_some()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    virtual_daa_score = self.status(true).await?;
+                }
+                other => return other,
+            }
+        }
+    }
+
     async fn select_inputs(
         &self,
         virtual_daa_score: u64,
@@ -467,6 +489,10 @@ impl Node {
         // A deposit is spent one output at a time.
         let max_inputs = if self.wallet.deposit.is_some() { 1 } else { MAX_INPUTS };
         available.retain(|entry| {
+            entry.utxo_entry.script_public_key == script
+                && !reserved.contains(&(entry.outpoint.transaction_id, entry.outpoint.index))
+        });
+        let mature = |entry: &RpcUtxosByAddressesEntry| {
             let utxo = &entry.utxo_entry;
             let maturity = if utxo.is_coinbase {
                 params.coinbase_maturity()
@@ -474,13 +500,13 @@ impl Node {
                 REORG_BUFFER_DAA
             };
             utxo.block_daa_score.saturating_add(maturity) <= virtual_daa_score
-                && utxo.script_public_key == script
-                && !reserved.contains(&(entry.outpoint.transaction_id, entry.outpoint.index))
-        });
+        };
+        let maturing: Vec<_> = available.iter().filter(|entry| !mature(entry)).cloned().collect();
+        available.retain(|entry| mature(entry));
         available.sort_by_key(|entry| std::cmp::Reverse(entry.utxo_entry.amount));
         let mut total = 0u64;
         let mut selected = Vec::new();
-        for entry in available.into_iter().take(max_inputs) {
+        for entry in available.iter().take(max_inputs).cloned() {
             total = total
                 .checked_add(entry.utxo_entry.amount)
                 .context("wallet balance overflow")?;
@@ -488,6 +514,17 @@ impl Node {
             if total >= required {
                 return Ok(selected);
             }
+        }
+        // Fresh change that would cover the request only waits for a few blocks.
+        let mut soon: Vec<_> = available.into_iter().chain(maturing).collect();
+        soon.sort_by_key(|entry| std::cmp::Reverse(entry.utxo_entry.amount));
+        let soon_total: u64 = soon
+            .iter()
+            .take(max_inputs)
+            .map(|entry| entry.utxo_entry.amount)
+            .sum();
+        if soon_total >= required {
+            return Err(anyhow::Error::new(ChangeMaturing));
         }
         bail!("wallet needs {required} spendable sompi, including change")
     }
@@ -757,6 +794,21 @@ fn escrow_keys(
         .map(|provider| provider.escrow_pubkey.as_bytes())
         .collect()
 }
+
+/// Longest wait for fresh change to become spendable before a request is refused.
+const CHANGE_WAIT: Duration = Duration::from_secs(60);
+
+/// The wallet holds enough, but part of it is change that needs a few more blocks.
+#[derive(Debug)]
+pub(crate) struct ChangeMaturing;
+
+impl std::fmt::Display for ChangeMaturing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the wallet's change is not spendable yet; retry in a few seconds")
+    }
+}
+
+impl std::error::Error for ChangeMaturing {}
 
 /// The trusted node did not answer within `RPC_TIMEOUT`.
 #[derive(Debug)]
