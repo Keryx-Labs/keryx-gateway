@@ -298,10 +298,14 @@ async fn chat_completion<B: Backend>(
                 "function_call",
             )
         }
-        None => (
-            json!({ "role": "assistant", "content": completion.text }),
-            "stop",
-        ),
+        None => {
+            let text = if tools.is_some() {
+                tools::ToolPlan::drop_empty_calls(&completion.text)
+            } else {
+                completion.text.clone()
+            };
+            (json!({ "role": "assistant", "content": text }), "stop")
+        }
     };
     let mut keryx = json!(completion.receipt);
     if let Some(sources) = &completion.sources {

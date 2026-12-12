@@ -134,7 +134,8 @@ impl ToolPlan {
              To call tools, reply with only this JSON object and nothing else:\n\
              {{\"tool_calls\":[{{\"name\":\"<tool name>\",\"arguments\":{{<arguments that match the tool's schema>}}}}]}}\n\
              Tool results come back in messages with the role \"tool\". \
-             When no tool is needed, or the results answer the question, reply with the final answer in plain text.\n"
+             When no tool is needed, or the results answer the question, reply with the final answer in plain text. \
+             Never reply with an empty tool_calls list: write the answer instead.\n"
         );
         if !self.parallel {
             out.push_str("Call at most one tool per reply.\n");
@@ -148,6 +149,43 @@ impl ToolPlan {
         }
         out.push('\n');
         Ok(out)
+    }
+
+    /// A plain-text answer without an empty `{"tool_calls":[]}` object a model added to say it
+    /// needs no tool, with the text around it kept.
+    pub(super) fn drop_empty_calls(text: &str) -> String {
+        let Some(start) = text.find("\"tool_calls\"") else {
+            return text.to_owned();
+        };
+        let Some(open) = text[..start].rfind('{') else {
+            return text.to_owned();
+        };
+        let mut stream = serde_json::Deserializer::from_str(&text[open..]).into_iter::<Value>();
+        let empty = matches!(
+            stream.next(),
+            Some(Ok(Value::Object(object)))
+                if object.len() == 1 && object.get("tool_calls").and_then(Value::as_array).is_some_and(Vec::is_empty)
+        );
+        if !empty {
+            return text.to_owned();
+        }
+        let end = open + stream.byte_offset();
+        let strip_fence = |part: &str| {
+            part.trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```json")
+                .trim_end_matches("```")
+                .trim()
+                .to_owned()
+        };
+        let before = strip_fence(&text[..open]);
+        let after = strip_fence(&text[end..]);
+        [before, after]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Tool calls in the answer, with the text before them; `None` when the answer is plain text.
@@ -249,6 +287,19 @@ mod tests {
             .read("```json\n{\"tool_calls\":[{\"name\":\"search\"},{\"name\":\"fetch\"}]}\n```")
             .unwrap();
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_tool_list_is_dropped_from_a_plain_answer() {
+        assert_eq!(ToolPlan::drop_empty_calls("{\"tool_calls\":[]}"), "");
+        assert_eq!(ToolPlan::drop_empty_calls("OK, all healthy.\n{\"tool_calls\":[]}"), "OK, all healthy.");
+        assert_eq!(ToolPlan::drop_empty_calls("```json\n{\"tool_calls\": []}\n```\nOK"), "OK");
+        // Anything else is left as the model wrote it.
+        assert_eq!(ToolPlan::drop_empty_calls("The answer is 42."), "The answer is 42.");
+        let not_empty = "{\"tool_calls\":[{\"name\":\"other\"}]}";
+        assert_eq!(ToolPlan::drop_empty_calls(not_empty), not_empty);
+        let extra = "{\"tool_calls\":[],\"note\":1}";
+        assert_eq!(ToolPlan::drop_empty_calls(extra), extra);
     }
 
     #[test]
