@@ -693,7 +693,10 @@ impl Till {
             Some(false) if transaction.is_none() && refused_unsent(reply["errorReason"].as_str().unwrap_or_default()) => {
                 Outcome::Refused(encoded)
             }
-            _ => Outcome::Doubtful(transaction.map(str::to_owned)),
+            _ => {
+                eprintln!("keryx-gateway: x402 settlement not confirmed: {}", reply["errorReason"]);
+                Outcome::Doubtful(transaction.map(str::to_owned))
+            }
         }
     }
 
