@@ -6,7 +6,8 @@
 //! is in hand, so a client is never charged for a request that failed.
 //!
 //! One purchase is one Keryx request, collected once. A purchase is named by the client's
-//! `payment-identifier` and its payer, or without an identifier by the payment itself.
+//! `payment-identifier` and its payer, or without an identifier by the payment itself. What was
+//! collected is recorded with the Keryx request it paid for, and covers no other request.
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -15,14 +16,30 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE},
 };
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as SyncMutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{sleep, timeout},
+};
 
+use self::{
+    chain::{Chain, Verdict},
+    proof::Proof,
+};
 use super::ApiError;
 use crate::store;
+
+mod chain;
+pub(super) mod proof;
 
 pub(super) const REQUIRED_HEADER: &str = "payment-required";
 pub(super) const SIGNATURE_HEADER: &str = "payment-signature";
@@ -33,7 +50,21 @@ const MAX_HEADER: usize = 64 * 1024;
 const USDC_DECIMALS: u32 = 6;
 /// x402 extension that carries an identifier chosen by the client for one logical request.
 const PAYMENT_ID: &str = "payment-identifier";
-const SETTLE_LOCKS: usize = 64;
+/// Seconds a payment must outlive the longest wait for an answer, to be collected after it.
+const SETTLE_MARGIN: u64 = 30;
+/// Pauses between tries of a settlement whose outcome is not known.
+#[cfg(not(test))]
+const SETTLE_PAUSES: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
+#[cfg(test)]
+const SETTLE_PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
+/// Payments checked with the facilitator at the same time, and how long another one waits.
+const VERIFY_SLOTS: usize = 8;
+const VERIFY_PATIENCE: Duration = Duration::from_secs(5);
+/// Seconds a client's clock may be ahead.
+const CLOCK_MARGIN: u64 = 600;
+/// Answers a payer may leave uncollected within `UNPAID_WINDOW` before being refused.
+const UNPAID_LIMIT: usize = 3;
+const UNPAID_WINDOW: Duration = Duration::from_secs(24 * 3600);
 
 /// Operator settings, read from the JSON file named by `KERYX_GATEWAY_X402_CONFIG`.
 #[derive(Deserialize)]
@@ -45,28 +76,26 @@ struct Settings {
     /// USD price of one request, per model id (`keryx-t0` … `keryx-t7`), as a decimal string.
     prices_usd: BTreeMap<String, String>,
     /// Where USDC is received, per network.
-    pay_to: PayTo,
+    pay_to: PerNetwork,
     /// Seconds a signed payment stays valid.
-    #[serde(default = "default_timeout")]
-    max_timeout_seconds: u64,
+    max_timeout_seconds: Option<u64>,
     /// Use Base Sepolia and Solana devnet instead of the main networks.
     #[serde(default)]
     testnet: bool,
+    /// JSON-RPC nodes asked about a payment whose settlement is in doubt; public ones by default.
+    #[serde(default)]
+    rpc: PerNetwork,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PayTo {
+struct PerNetwork {
     base: Option<String>,
     solana: Option<String>,
 }
 
 fn default_facilitator() -> String {
     "https://facilitator.payai.network".to_owned()
-}
-
-fn default_timeout() -> u64 {
-    300
 }
 
 /// One network a client may pay on, with the fixed part of its payment requirements.
@@ -82,6 +111,9 @@ pub(super) struct X402 {
     prices: BTreeMap<u8, u64>,
     rails: Vec<Rail>,
     timeout: u64,
+    /// Seconds a new payment must still be valid for.
+    validity: u64,
+    verifying: Semaphore,
     till: Arc<Till>,
 }
 
@@ -89,46 +121,110 @@ pub(super) struct X402 {
 struct Till {
     client: Client,
     facilitator: String,
-    /// Payment key to purchase key, written before the purchase is run.
+    chain: Chain,
+    /// `Binding` of each payment key, written before the purchase is run.
     payments: PathBuf,
-    /// Purchase key to the payment sent for settlement, until its outcome is known.
+    /// `Sent` of each purchase whose settlement has no known outcome yet.
     settling: PathBuf,
-    /// Purchase key to the settlement receipt.
+    /// `Settled` of each purchase.
     settled: PathBuf,
-    /// Held while a purchase is settled; purchases share them by key.
-    locks: Vec<Mutex<()>>,
+    /// One per purchase being settled.
+    locks: SyncMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Answered requests each payer left uncollected, and since when.
+    unpaid: SyncMutex<HashMap<String, (HashSet<String>, Instant)>>,
 }
 
-/// A payment sent for settlement.
+/// The purchase a payment was first presented for.
+#[derive(Serialize, Deserialize)]
+struct Binding {
+    purchase: String,
+    /// Digest of the payment as it was sent: a spent one must come back unchanged.
+    payment: String,
+    /// Digest of the identifier it came with.
+    id: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Payment {
     payload: Value,
     requirements: Value,
+    payer: Option<String>,
 }
 
-/// A payment the facilitator found valid, waiting for the answer before it is settled.
-pub(super) struct Verified {
+/// A payment sent for settlement, for the Keryx request `request`.
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    request: String,
     payment: Payment,
+    /// Unix time of the first try.
+    at: u64,
+    /// The transaction the facilitator named without confirming it.
+    transaction: Option<String>,
+}
+
+/// What was collected for the Keryx request `request`.
+#[derive(Serialize, Deserialize)]
+struct Settled {
+    request: String,
+    receipt: String,
+}
+
+/// The facilitator's answer to a settlement.
+enum Outcome {
+    Collected(String),
+    /// Refused as it was checked, before anything was sent to the chain.
+    Refused(String),
+    /// Anything else, with the transaction it names.
+    Doubtful(Option<String>),
+}
+
+/// How far a payment got.
+enum Progress {
+    Collected(String),
+    /// It can no longer be collected. `blame` when the payer made it so.
+    Lost { reply: Option<String>, blame: bool },
+    Open,
+}
+
+/// An admitted payment.
+pub(super) struct Verified {
     /// Purchase key, and idempotency key of the Keryx request.
     pub(super) key: String,
+    /// Found valid by the facilitator, and settled once the answer is ready. `None` when a payment
+    /// was already sent for this purchase: only its saved request may be answered.
+    payment: Option<Payment>,
 }
 
 impl X402 {
-    /// Reads the settings and asks the facilitator what it needs for Solana.
-    pub(super) async fn load(path: &str, data_dir: PathBuf) -> Result<Self> {
+    /// Reads the settings and asks the facilitator what it needs for Solana. `wait` is the longest
+    /// time an answer is waited for.
+    pub(super) async fn load(path: &str, data_dir: PathBuf, wait: Duration) -> Result<Self> {
         let settings: Settings = serde_json::from_slice(
             &fs::read(path).with_context(|| format!("read the x402 settings at {path}"))?,
         )
         .context("parse the x402 settings")?;
+        let [base_rpc, solana_rpc] = if settings.testnet {
+            ["https://sepolia.base.org", "https://api.devnet.solana.com"]
+        } else {
+            ["https://base-rpc.publicnode.com", "https://api.mainnet-beta.solana.com"]
+        };
+        let base_rpc = settings.rpc.base.unwrap_or_else(|| base_rpc.to_owned());
+        let solana_rpc = settings.rpc.solana.unwrap_or_else(|| solana_rpc.to_owned());
         ensure!(
-            settings.facilitator.starts_with("https://")
-                || settings.facilitator.starts_with("http://127.0.0.1")
-                || settings.facilitator.starts_with("http://localhost"),
-            "the x402 facilitator must be an https URL"
+            [&settings.facilitator, &base_rpc, &solana_rpc].into_iter().all(|url| {
+                url.starts_with("https://")
+                    || url.starts_with("http://127.0.0.1")
+                    || url.starts_with("http://localhost")
+            }),
+            "the x402 facilitator and RPC nodes must be https URLs"
         );
+        let validity = wait.as_secs() + SETTLE_MARGIN;
+        // As much again for the client to sign and send.
+        let shortest = validity + SETTLE_MARGIN;
+        let timeout = settings.max_timeout_seconds.unwrap_or(shortest.max(300));
         ensure!(
-            (30..=3600).contains(&settings.max_timeout_seconds),
-            "max_timeout_seconds must be between 30 and 3600"
+            (shortest..=3600).contains(&timeout),
+            "max_timeout_seconds must be between {shortest} (KERYX_GATEWAY_WAIT_SECONDS plus a margin) and 3600"
         );
         let mut prices = BTreeMap::new();
         for (model, usd) in &settings.prices_usd {
@@ -212,12 +308,14 @@ impl X402 {
         }
         ensure!(!rails.is_empty(), "set pay_to.base, pay_to.solana or both");
         let till = Till {
+            chain: Chain { client: client.clone(), base: base_rpc, solana: solana_rpc },
             client,
             facilitator,
             payments: data_dir.join("x402-payments"),
             settling: data_dir.join("x402-settling"),
             settled: data_dir.join("x402-settled"),
-            locks: (0..SETTLE_LOCKS).map(|_| Mutex::default()).collect(),
+            locks: SyncMutex::default(),
+            unpaid: SyncMutex::default(),
         };
         for dir in [&till.payments, &till.settling, &till.settled] {
             fs::create_dir_all(dir)?;
@@ -225,7 +323,9 @@ impl X402 {
         Ok(Self {
             prices,
             rails,
-            timeout: settings.max_timeout_seconds,
+            timeout,
+            validity,
+            verifying: Semaphore::new(VERIFY_SLOTS),
             till: Arc::new(till),
         })
     }
@@ -285,12 +385,14 @@ impl X402 {
         error
     }
 
-    /// Checks the client's payment against this request's price, then with the facilitator.
+    /// Checks the client's payment against this request's price, then with the facilitator. `keeps`
+    /// tells whether the Keryx request of a purchase is still kept.
     pub(super) async fn verify(
         &self,
         headers: &HeaderMap,
         tier: u8,
         url: &str,
+        keeps: impl Fn(&str) -> Result<bool, ApiError>,
     ) -> Result<Verified, ApiError> {
         let Some(signature) = headers.get(SIGNATURE_HEADER) else {
             return Err(self.payment_required(tier, url, "Pay for this request with x402."));
@@ -305,8 +407,25 @@ impl X402 {
         if payload["x402Version"] != VERSION {
             return Err(self.payment_required(tier, url, "Only x402 version 2 is accepted."));
         }
-        // The client names the requirements it paid against: they must be exactly one of ours.
+        let id = payment_id(&payload)?.map(str::to_owned);
         let accepted = &payload["accepted"];
+        let network = accepted["network"].as_str().unwrap_or_default();
+        if !self.rails.iter().any(|rail| rail.network == network) {
+            return Err(self.payment_required(tier, url, "The payment is not on one of the listed networks."));
+        }
+        let proof = Proof::read(network, &payload["payload"]).ok_or_else(|| {
+            ApiError::invalid("The payment must be exactly an EIP-3009 authorization on Base, or a transaction on Solana.")
+        })?;
+        // A payment that may be spent already is not checked again: it only leads to the purchase
+        // it was first presented for, whatever the prices are now.
+        let resume = || match self.till.resume(&proof, id.as_deref())? {
+            Some(key) if !keeps(&key)? => Err(answer_gone()),
+            found => Ok(found.map(|key| Verified { key, payment: None })),
+        };
+        if let Some(verified) = resume()? {
+            return Ok(verified);
+        }
+        // The client names the requirements it paid against: they must be exactly one of ours.
         let requirements = self
             .requirements(tier)?
             .into_iter()
@@ -318,18 +437,34 @@ impl X402 {
             .ok_or_else(|| {
                 self.payment_required(tier, url, "The payment does not match this request's price.")
             })?;
-        let id = payment_id(&payload)?.map(str::to_owned);
-        let payment_key = key(&canonical(&payload["payload"]));
-        let payment = Payment { payload, requirements };
-        let bound = store::fresh(&self.till.payments.join(&payment_key));
-        // A payment that may be spent already is not checked again: it only leads to the purchase
-        // it was first presented for.
-        if let Some(key) = &bound
-            && self.till.started(key)
+        let bound = self.till.binding(&proof.key)?.map(|bound| bound.purchase);
+        // Once its Keryx request is made, a payment is taken as it is.
+        let made = bound.as_deref().map(&keeps).transpose()?.unwrap_or(false);
+        if let Some(end) = proof.valid_before
+            && !made
         {
-            return Ok(Verified { payment, key: key.clone() });
+            let now = super::unix_now();
+            if end < now + self.validity || end > now + self.timeout + CLOCK_MARGIN {
+                return Err(self.payment_required(
+                    tier,
+                    url,
+                    "The payment must be valid for maxTimeoutSeconds, no less and no more.",
+                ));
+            }
         }
-        let reply = self.till.call("verify", &payment).await.ok_or_else(|| {
+        let mut payment = Payment { payload, requirements, payer: None };
+        let reply = {
+            let slot = timeout(VERIFY_PATIENCE, self.verifying.acquire()).await;
+            let Ok(Ok(_slot)) = slot else {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "gateway_busy",
+                    "The gateway is checking other payments. Nothing was charged; retry shortly.",
+                ));
+            };
+            self.till.call("verify", &payment).await
+        }
+        .ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "facilitator_unavailable",
@@ -337,112 +472,229 @@ impl X402 {
             )
         })?;
         if reply["isValid"] != true {
+            // It may have been collected while it was being checked.
+            if let Some(verified) = resume()? {
+                return Ok(verified);
+            }
             return Err(self.payment_required(tier, url, "The facilitator refused the payment."));
         }
-        if let Some(key) = bound {
-            return Ok(Verified { payment, key });
-        }
-        let purchase = match id {
-            Some(id) => {
-                let payer = reply["payer"].as_str().filter(|payer| !payer.is_empty()).ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "payer_unknown",
-                        "The facilitator did not name the payer, so the payment identifier cannot be used. Nothing was charged.",
-                    )
-                })?;
-                // EVM addresses are the same in any case; Solana ones are not.
-                let payer = if payer.starts_with("0x") { payer.to_ascii_lowercase() } else { payer.to_owned() };
-                key(&format!("{PAYMENT_ID}\0{payer}\0{id}"))
+        // EVM addresses are the same in any case; Solana ones are not.
+        payment.payer = reply["payer"].as_str().filter(|payer| !payer.is_empty()).map(|payer| {
+            if payer.starts_with("0x") { payer.to_ascii_lowercase() } else { payer.to_owned() }
+        });
+        let purchase = match (bound, &id, &payment.payer) {
+            (Some(purchase), _, _) => purchase,
+            (None, None, _) => proof.key.clone(),
+            (None, Some(id), Some(payer)) => key(&format!("{PAYMENT_ID}\0{payer}\0{id}")),
+            (None, Some(_), None) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "payer_unknown",
+                    "The facilitator did not name the payer, so the payment identifier cannot be used. Nothing was charged.",
+                ));
             }
-            None => payment_key.clone(),
         };
-        let key = self.till.bind(&payment_key, purchase)?;
-        Ok(Verified { payment, key })
+        if payment.payer.as_deref().is_some_and(|payer| self.till.owes(payer)) && !keeps(&purchase)? {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "payer_refused",
+                "Several answers to this payer could not be collected. Nothing was charged; retry in a day.",
+            ));
+        }
+        let key = self.till.bind(&proof, id.as_deref(), purchase)?;
+        Ok(Verified { payment: Some(payment), key })
     }
 
-    /// Collects a purchase once its answer is ready. It is collected once, whichever payment is
-    /// presented: later calls get the first settlement back. Runs to its end even if the client
-    /// goes away, so that the outcome is always recorded.
-    pub(super) async fn settle(&self, verified: &Verified) -> Result<String, ApiError> {
+    /// Collects a purchase once the answer of the Keryx request `request` is ready. It is collected
+    /// once, whichever payment is presented: later calls get the first settlement back. Runs to its
+    /// end even if the client goes away, so that the outcome is always recorded.
+    pub(super) async fn settle(&self, verified: Verified, request: &str) -> Result<String, ApiError> {
         let till = self.till.clone();
-        let (key, payment) = (verified.key.clone(), verified.payment.clone());
-        tokio::spawn(async move { till.settle(&key, payment).await })
+        let request = request.to_owned();
+        tokio::spawn(async move { till.settle(&verified.key, verified.payment, request).await })
             .await
             .map_err(|_| ApiError::internal())?
     }
 }
 
 impl Till {
-    /// Whether a payment was sent for settlement for this purchase.
-    fn started(&self, key: &str) -> bool {
-        store::fresh(&self.settled.join(key)).is_some()
-            || store::fresh(&self.settling.join(key)).is_some()
+    fn binding(&self, payment: &str) -> Result<Option<Binding>, ApiError> {
+        read(&self.payments.join(payment))
+    }
+
+    /// The purchase of a payment that was already sent for settlement, or whose purchase was
+    /// settled with another one.
+    fn resume(&self, proof: &Proof, id: Option<&str>) -> Result<Option<String>, ApiError> {
+        let Some(bound) = self.binding(&proof.key)? else { return Ok(None) };
+        if bound.id != id.map(key) {
+            return Err(reused());
+        }
+        let started = bound.payment == proof.digest
+            && (read::<Settled>(&self.settled.join(&bound.purchase))?.is_some()
+                || read::<Sent>(&self.settling.join(&bound.purchase))?.is_some());
+        Ok(started.then_some(bound.purchase))
     }
 
     /// Ties a payment to the first purchase it is presented for, and returns that purchase.
-    fn bind(&self, payment: &str, purchase: String) -> Result<String, ApiError> {
-        let path = self.payments.join(payment);
-        match store::persist(&path, purchase.as_bytes()) {
-            Ok(()) => Ok(purchase),
-            Err(_) => store::fresh(&path).ok_or_else(ApiError::internal),
+    fn bind(&self, proof: &Proof, id: Option<&str>, purchase: String) -> Result<String, ApiError> {
+        let binding = Binding { purchase, payment: proof.digest.clone(), id: id.map(key) };
+        let bytes = serde_json::to_vec(&binding).map_err(|_| ApiError::internal())?;
+        if store::persist(&self.payments.join(&proof.key), &bytes).is_ok() {
+            return Ok(binding.purchase);
         }
+        // The same payment was presented at the same moment: the first one decides.
+        let first = self.binding(&proof.key)?.ok_or_else(ApiError::internal)?;
+        if first.id != binding.id {
+            return Err(reused());
+        }
+        Ok(first.purchase)
     }
 
-    async fn settle(&self, key: &str, payment: Payment) -> Result<String, ApiError> {
-        let lock: usize = key.bytes().map(usize::from).sum();
-        let _guard = self.locks[lock % SETTLE_LOCKS].lock().await;
+    fn unpaid(&self) -> std::sync::MutexGuard<'_, HashMap<String, (HashSet<String>, Instant)>> {
+        self.unpaid.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn owes(&self, payer: &str) -> bool {
+        self.unpaid()
+            .get(payer)
+            .is_some_and(|(requests, since)| requests.len() >= UNPAID_LIMIT && since.elapsed() < UNPAID_WINDOW)
+    }
+
+    fn mark(&self, payer: Option<&str>, request: &str, paid: bool) {
+        let Some(payer) = payer else { return };
+        let mut unpaid = self.unpaid();
+        if paid {
+            if let Some((requests, _)) = unpaid.get_mut(payer) {
+                requests.remove(request);
+            }
+            return;
+        }
+        unpaid.retain(|_, (_, since)| since.elapsed() < UNPAID_WINDOW);
+        let (requests, _) = unpaid.entry(payer.to_owned()).or_insert_with(|| (HashSet::new(), Instant::now()));
+        requests.insert(request.to_owned());
+    }
+
+    async fn settle(&self, key: &str, mut payment: Option<Payment>, request: String) -> Result<String, ApiError> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(key.to_owned()).or_default().clone()
+        };
+        let _guard = lock.lock().await;
         for dir in [&self.payments, &self.settling, &self.settled] {
             store::prune(dir, store::RETENTION);
         }
         let settled = self.settled.join(key);
-        if let Some(header) = store::fresh(&settled) {
-            return Ok(header);
+        if let Some(done) = read::<Settled>(&settled)?.filter(|done| done.request == request) {
+            return Ok(done.receipt);
         }
-        // A payment whose outcome is unknown is tried again in place of any newer one.
+        // A payment whose outcome is unknown comes before any newer one, which is used only once
+        // the first is known to be lost.
         let settling = self.settling.join(key);
-        let earlier = store::fresh(&settling)
-            .map(|text| serde_json::from_str::<Payment>(&text).map_err(|_| ApiError::internal()))
-            .transpose()?;
-        let retried = earlier.is_some();
-        let payment = match earlier {
-            Some(earlier) => earlier,
-            None => {
-                serde_json::to_vec(&payment)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|bytes| store::replace(&settling, &bytes))
-                    .map_err(|_| ApiError::internal())?;
-                payment
+        let mut earlier = read::<Sent>(&settling)?.filter(|sent| sent.request == request);
+        let mut refusal = None;
+        loop {
+            let doubtful = earlier.is_some();
+            let mut sent = match (earlier.take(), payment.take()) {
+                (Some(sent), newer) => {
+                    payment = newer;
+                    sent
+                }
+                (None, Some(payment)) => {
+                    let sent = Sent { request: request.clone(), payment, at: super::unix_now(), transaction: None };
+                    write(&settling, &sent)?;
+                    sent
+                }
+                (None, None) => return Err(refusal.unwrap_or_else(answer_gone)),
+            };
+            match self.pursue(&mut sent, doubtful, &settling).await? {
+                Progress::Collected(receipt) => {
+                    self.mark(sent.payment.payer.as_deref(), &request, true);
+                    // Without this record the payment stays marked as sent, and is never replaced.
+                    if write(&settled, &Settled { request, receipt: receipt.clone() }).is_ok() {
+                        let _ = fs::remove_file(&settling);
+                    }
+                    return Ok(receipt);
+                }
+                Progress::Lost { reply, blame } => {
+                    if blame {
+                        self.mark(sent.payment.payer.as_deref(), &request, false);
+                    }
+                    let _ = fs::remove_file(&settling);
+                    let mut error = ApiError::new(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "payment_not_settled",
+                        "The payment could not be collected; the answer is withheld.",
+                    );
+                    error.payment_response = reply;
+                    refusal = Some(error);
+                }
+                Progress::Open => {
+                    // Sent and not confirmed: counted until it is.
+                    if sent.transaction.is_some() {
+                        self.mark(sent.payment.payer.as_deref(), &request, false);
+                    }
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "settlement_unconfirmed",
+                        "The settlement is not confirmed yet. Retry with the same payment, or with the same payment identifier: the request is not charged twice.",
+                    ));
+                }
             }
-        };
-        let reply = self.call("settle", &payment).await;
-        let header = match reply.as_ref().and_then(|reply| reply["success"].as_bool()) {
-            Some(true) => STANDARD.encode(reply.unwrap_or_default().to_string()),
-            // The first try may have collected it: the answer is given, without a receipt.
-            Some(false) if retried => String::new(),
-            Some(false) => {
-                let _ = fs::remove_file(&settling);
-                let mut error = ApiError::new(
-                    StatusCode::PAYMENT_REQUIRED,
-                    "payment_not_settled",
-                    "The payment could not be collected; the answer is withheld.",
-                );
-                error.payment_response = Some(STANDARD.encode(reply.unwrap_or_default().to_string()));
-                return Err(error);
-            }
-            None => {
-                return Err(ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "settlement_unconfirmed",
-                    "The facilitator did not confirm the settlement. Retry with the same payment, or with the same payment identifier: the request is not charged twice.",
-                ));
-            }
-        };
-        // Without the receipt the payment stays marked as sent, and is never replaced by another.
-        if store::replace(&settled, header.as_bytes()).is_ok() {
-            let _ = fs::remove_file(&settling);
         }
-        Ok(header)
+    }
+
+    /// Tries a payment until its outcome is known, or for a few tries. Once in doubt, only its
+    /// chain tells whether it was collected.
+    async fn pursue(&self, sent: &mut Sent, mut doubtful: bool, settling: &Path) -> Result<Progress, ApiError> {
+        let mut pauses = SETTLE_PAUSES.iter();
+        loop {
+            if doubtful {
+                let now = super::unix_now();
+                let verdict = self.chain.verdict(&sent.payment, sent.at, sent.transaction.as_deref(), now).await;
+                match verdict {
+                    Verdict::Paid(transaction) => {
+                        let receipt = json!({
+                            "success": true, "transaction": transaction,
+                            "network": sent.payment.requirements["network"], "payer": sent.payment.payer,
+                        });
+                        return Ok(Progress::Collected(STANDARD.encode(receipt.to_string())));
+                    }
+                    Verdict::Diverted => return Ok(Progress::Lost { reply: None, blame: true }),
+                    Verdict::Expired => {
+                        return Ok(Progress::Lost { reply: None, blame: sent.transaction.is_some() });
+                    }
+                    Verdict::Open => {}
+                }
+            }
+            match self.collect(&sent.payment).await {
+                Outcome::Collected(receipt) => return Ok(Progress::Collected(receipt)),
+                Outcome::Refused(reply) if !doubtful => {
+                    return Ok(Progress::Lost { reply: Some(reply), blame: true });
+                }
+                Outcome::Doubtful(Some(transaction)) => {
+                    sent.transaction = Some(transaction);
+                    write(settling, sent)?;
+                }
+                Outcome::Refused(_) | Outcome::Doubtful(None) => {}
+            }
+            doubtful = true;
+            let Some(pause) = pauses.next() else { return Ok(Progress::Open) };
+            sleep(*pause).await;
+        }
+    }
+
+    async fn collect(&self, payment: &Payment) -> Outcome {
+        let Some(reply) = self.call("settle", payment).await else { return Outcome::Doubtful(None) };
+        let transaction = reply["transaction"].as_str().filter(|transaction| !transaction.is_empty());
+        let encoded = STANDARD.encode(reply.to_string());
+        match reply["success"].as_bool() {
+            Some(true) => Outcome::Collected(encoded),
+            Some(false) if transaction.is_none() && refused_unsent(reply["errorReason"].as_str().unwrap_or_default()) => {
+                Outcome::Refused(encoded)
+            }
+            _ => Outcome::Doubtful(transaction.map(str::to_owned)),
+        }
     }
 
     /// The facilitator's reply, or `None` when there is none to read.
@@ -462,6 +714,48 @@ impl Till {
         let bytes = crate::relay_body(response).await.ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// A record still within its retention. One that cannot be read is an error, never an absence.
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ApiError> {
+    store::fresh(path)
+        .and_then(|text| Ok(text.map(|text| serde_json::from_str(&text)).transpose()?))
+        .map_err(|error| {
+            eprintln!("keryx-gateway: an x402 record cannot be read: {error:#}");
+            ApiError::internal()
+        })
+}
+
+fn write(path: &Path, record: &impl Serialize) -> Result<(), ApiError> {
+    serde_json::to_vec(record)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| store::replace(path, &bytes))
+        .map_err(|_| ApiError::internal())
+}
+
+/// Whether a refusal without a transaction can only come from the checks made before sending. Any
+/// other may hide a payment that was sent, and is looked up on the chain.
+fn refused_unsent(reason: &str) -> bool {
+    ["insufficient_balance", "insufficient_funds", "valid_before", "invalid_signature"]
+        .iter()
+        .any(|end| reason.ends_with(end))
+}
+
+fn reused() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "payment_reused",
+        "This payment was first sent with another payment identifier. Send it unchanged.",
+    )
+}
+
+/// The refusal of a spent payment whose request is no longer kept.
+fn answer_gone() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "payment_spent",
+        "This payment was already used, and its answer is no longer kept. Sign a new one.",
+    )
 }
 
 fn key(text: &str) -> String {

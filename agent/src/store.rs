@@ -43,13 +43,17 @@ pub(crate) fn prune(dir: &Path, keep: Duration) {
     }
 }
 
-/// Text of a file still within its retention.
-pub(crate) fn fresh(path: &Path) -> Option<String> {
+/// Text of a file still within its retention; `None` when there is none.
+pub(crate) fn fresh(path: &Path) -> Result<Option<String>> {
     // A clock set back leaves no age: the file still counts.
     if age(path).is_some_and(|age| age > RETENTION) {
-        return None;
+        return Ok(None);
     }
-    fs::read_to_string(path).ok()
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) struct Wallet {
@@ -266,12 +270,12 @@ impl Store {
             }
             // Missing a saved request here would sign and pay a second one for the same key: only
             // a file that is plainly not a request is passed over, never one that failed to open.
-            let file = match File::open(entry.path()) {
-                Ok(file) => file,
+            let bytes = match fs::read(entry.path()) {
+                Ok(bytes) => Zeroizing::new(bytes),
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context("read a saved request"),
             };
-            let Ok(saved) = serde_json::from_reader::<_, LocalRequest>(file) else { continue };
+            let Ok(saved) = serde_json::from_slice::<LocalRequest>(&bytes) else { continue };
             if saved.transaction_id.to_string() != id {
                 continue;
             }

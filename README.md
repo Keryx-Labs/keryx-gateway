@@ -144,7 +144,7 @@ The gateway handles the requests of one agent. It prepares one request at a time
 
 ## Pay per request with x402
 
-A gateway can also sell its requests to agents that hold no KRX. With x402 enabled, a request sent without the API key is answered with `402 Payment Required` and the price in USDC, on Base and on Solana. The agent signs a USDC payment and sends the request again with it; any x402 client library does this on its own. The gateway checks the payment, pays the Keryx request from its own wallet, and collects the USDC only once the answer is ready: a request that fails is never charged. Retrying with the same payment returns the same answer and is not charged twice. The operator's API key keeps working without payment.
+A gateway can also sell its requests to agents that hold no KRX. With x402 enabled, a request sent without the API key is answered with `402 Payment Required` and the price in USDC, on Base and on Solana. The agent signs a USDC payment and sends the request again with it; any x402 client library does this on its own. The gateway checks the payment, pays the Keryx request from its own wallet, and collects the USDC only once the answer is ready: a request that fails is never charged. An agent that disconnects after sending its request is still charged once the answer is ready, and gets that answer by retrying. Retrying with the same payment returns the same answer and is not charged twice. The operator's API key keeps working without payment.
 
 If the connection drops, an agent may not know whether it paid, and its x402 client signs a new payment when it tries again. To make that retry safe, the gateway supports the x402 [`payment-identifier`](https://docs.x402.org/extensions/payment-identifier) extension: the agent picks one identifier per request and sends it with every attempt. The same identifier from the same payer returns the saved answer, and the new payment is not collected. The same identifier with a different request is refused with `409 idempotency_conflict`. Identifiers are kept for 48 hours. Without one, a retry signed as a new payment is a new purchase.
 
@@ -165,10 +165,13 @@ Payments are verified and settled by a facilitator, [PayAI](https://facilitator.
 | `prices_usd` | Price of one request per model, in USD. A model left out cannot be paid for. |
 | `pay_to` | Where USDC is received. Give `base`, `solana` or both; each given network is offered to agents. |
 | `facilitator` | Optional. Another x402 facilitator URL. |
-| `max_timeout_seconds` | Optional, default 300. How long a signed payment stays valid. |
+| `max_timeout_seconds` | Optional, default 300, or more when `KERYX_GATEWAY_WAIT_SECONDS` is above 240. How long a signed payment stays valid. At least the wait plus 60 seconds. |
+| `rpc` | Optional. The JSON-RPC nodes used for that check, as `base` and `solana` URLs. Free public nodes by default; they limit requests, so set your own for real traffic. |
 | `testnet` | Optional. `true` uses Base Sepolia and Solana devnet, for tests with free test USDC. |
 
-`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request.
+`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
+
+If the facilitator does not say clearly whether it collected a payment, the gateway looks the payment up on Base or Solana. It collects another payment for the same request only once the first is known to be lost. Until then it answers `502 settlement_unconfirmed`, and the agent can retry.
 
 ## Gateway settings
 
@@ -176,7 +179,7 @@ Payments are verified and settled by a facilitator, [PayAI](https://facilitator.
 | --- | --- |
 | `KERYX_GATEWAY_API_KEY` | Required. The bearer token clients must send. |
 | `KERYX_GATEWAY_MAX_COST_SOMPI` | Required. The most one request may cost. |
-| `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` | No limit. The most the gateway may spend per UTC day. |
+| `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` | No limit; required with x402. The most the gateway may spend per UTC day. |
 | `KERYX_AGENT_DATA_DIR` | `keryx-wallet-<network>`. The wallet folder. |
 | `KERYX_NETWORK` | `mainnet`. Set it to `testnet-10` for testnet. |
 | `KERYX_GATEWAY_ADDR` | `127.0.0.1:8788`. The listen address. |

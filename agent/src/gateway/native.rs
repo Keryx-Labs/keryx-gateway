@@ -82,6 +82,14 @@ struct Spending {
     sompi: u64,
 }
 
+/// Name under which the request of an idempotency key is saved.
+fn saved_key(idempotency_key: &str) -> String {
+    let mut key = Sha256::new();
+    key.update(b"keryx-gateway:v1\0");
+    key.update(idempotency_key.as_bytes());
+    hex::encode(key.finalize())
+}
+
 fn today() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,20 +144,21 @@ impl NativeBackend {
             .join(format!("{}.json", request.transaction_id))
     }
 
-    fn spent_today(&self) -> u64 {
-        fs::read(self.spending_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Spending>(&bytes).ok())
-            .filter(|spending| spending.day == today())
-            .map_or(0, |spending| spending.sompi)
+    /// What was spent on the saved day, or on a new one. A counter that cannot be read is an error:
+    /// the daily limit must not start over. Neither does a clock that steps back reset it.
+    fn spending(&self) -> anyhow::Result<Spending> {
+        let saved = match fs::read(self.spending_path()) {
+            Ok(bytes) => serde_json::from_slice::<Spending>(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Spending::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let day = today();
+        Ok(if saved.day >= day { saved } else { Spending { day, sompi: 0 } })
     }
 
     fn record_spending(&self, cost: u64) -> anyhow::Result<()> {
-        self.write_spending(self.spent_today().saturating_add(cost))
-    }
-
-    fn write_spending(&self, sompi: u64) -> anyhow::Result<()> {
-        let spending = Spending { day: today(), sompi };
+        let mut spending = self.spending()?;
+        spending.sompi = spending.sompi.saturating_add(cost);
         // Replaced in one step: a crash never leaves a half-written counter.
         store::replace(&self.spending_path(), &serde_json::to_vec(&spending)?)
     }
@@ -185,10 +194,7 @@ impl NativeBackend {
         mut input: RequestInput,
         idempotency_key: &str,
     ) -> Result<(LocalRequest, bool), ApiError> {
-        let mut key = Sha256::new();
-        key.update(b"keryx-gateway:v1\0");
-        key.update(idempotency_key.as_bytes());
-        let key = hex::encode(key.finalize());
+        let key = saved_key(idempotency_key);
         let mut digest = Sha256::new();
         digest.update([input.tier]);
         digest.update(input.max_tokens.to_le_bytes());
@@ -243,9 +249,13 @@ impl NativeBackend {
                 "This model exceeds the configured request spending limit.",
             ));
         }
+        let spent = self.spending().map_err(|error| {
+            eprintln!("keryx-gateway: the daily spending counter cannot be read: {error:#}");
+            ApiError::internal()
+        })?;
         if self
             .daily_limit
-            .is_some_and(|limit| self.spent_today().saturating_add(model.cost_sompi) > limit)
+            .is_some_and(|limit| spent.sompi.saturating_add(model.cost_sompi) > limit)
         {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -526,6 +536,13 @@ impl NativeBackend {
 }
 
 impl Backend for NativeBackend {
+    fn keeps(&self, idempotency_key: &str) -> Result<bool, ApiError> {
+        self.store
+            .prepared(&saved_key(idempotency_key))
+            .map(|saved| saved.is_some())
+            .map_err(|_| ApiError::internal())
+    }
+
     async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
         match &self.relay {
             Some(relay) => self.relay_models(relay).await,

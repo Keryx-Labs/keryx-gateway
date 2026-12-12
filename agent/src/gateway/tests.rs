@@ -1,17 +1,38 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const TEST_KEY: &str = "gateway-fixture-key";
 const TEST_REPLY: &str = "This is a synthetic Keryx reply.";
 const TOOL_REPLY: &str = "Checking.\n```json\n{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}},{\"name\":\"get_time\",\"arguments\":\"{}\"}]}\n```";
 const REQUEST_TX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const LATER_TX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 type Observed = Arc<Mutex<Vec<(u8, u32, String, String)>>>;
 
-struct Fixture(Observed);
+#[derive(Clone, Default)]
+struct Fixture {
+    seen: Observed,
+    /// Set when saved requests are past their retention: a new one is made for any key.
+    expired: Arc<AtomicBool>,
+    /// Set to give each purchase its own transaction.
+    unique: Arc<AtomicBool>,
+}
 
 impl Backend for Fixture {
+    fn keeps(&self, key: &str) -> Result<bool, ApiError> {
+        Ok(!self.expired.load(Ordering::SeqCst) && self.seen.lock().unwrap().iter().any(|seen| seen.3 == key))
+    }
+
     async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
         Ok(vec![
             ChatModel {
@@ -34,7 +55,7 @@ impl Backend for Fixture {
     }
 
     async fn complete(&self, input: RequestInput, key: &str) -> Result<Completion, ApiError> {
-        self.0.lock().unwrap().push((
+        self.seen.lock().unwrap().push((
             input.tier,
             input.max_tokens,
             input.prompt.to_string(),
@@ -47,6 +68,9 @@ impl Backend for Fixture {
                 "Synthetic pending request.",
             )
             .for_transaction(REQUEST_TX));
+        }
+        if input.prompt.contains("Think slowly") {
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
         let tools = input.prompt.starts_with("You can call tools.");
         let decision = input.decision.as_ref().map(|decision| {
@@ -64,7 +88,13 @@ impl Backend for Fixture {
             receipt: Receipt {
                 network: "testnet-10".into(),
                 model_id: "a".repeat(64),
-                request_transaction_id: REQUEST_TX.into(),
+                request_transaction_id: if self.unique.load(Ordering::SeqCst) {
+                    key.trim_start_matches("x402-").into()
+                } else if self.expired.load(Ordering::SeqCst) {
+                    LATER_TX.into()
+                } else {
+                    REQUEST_TX.into()
+                },
                 response_transaction_id: Some("2".repeat(64)),
                 accepting_block: "3".repeat(64),
                 cost_sompi: 180_000_000,
@@ -76,7 +106,7 @@ impl Backend for Fixture {
 async fn start_fixture() -> (String, Observed, tokio::task::JoinHandle<()>) {
     let seen = Observed::default();
     let app = Gateway::router(
-        Fixture(seen.clone()),
+        Fixture { seen: seen.clone(), ..Fixture::default() },
         Zeroizing::new(TEST_KEY.into()),
         180_000_000,
         web::Mode::Off,
@@ -603,35 +633,77 @@ async fn refuses_invalid_decisions_before_preparation() {
     server.abort();
 }
 
-/// A facilitator that accepts any payment whose payload says `"valid": true`, and counts calls.
-/// With `"settle": "slow"` it settles after a pause; with `"lost"` its first settlement gets no
-/// readable reply, and the next ones are refused as already collected.
-async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
-    use axum::routing::{get, post};
-    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
-    let answer = |kind: &'static str, calls: Arc<Mutex<Vec<String>>>| {
-        post(move |Json(body): Json<Value>| async move {
-            calls.lock().unwrap().push(kind.to_owned());
+/// A facilitator and a Base node. The signature of a payment says how its settlement goes, see
+/// `settle_reply`; a `forged` one is not valid.
+async fn mock_facilitator() -> (String, Calls) {
+    let calls = Calls::default();
+    // What became of each authorization on the chain, by nonce.
+    let chain: Arc<Mutex<HashMap<String, (Spent, Value)>>> = Arc::default();
+    let answer = |kind: &'static str, calls: Calls| {
+        let chain = chain.clone();
+        axum::routing::post(move |Json(body): Json<Value>| async move {
             assert_eq!(body["x402Version"], 2);
-            let valid = body["paymentPayload"]["payload"]["valid"] == true;
-            let network = body["paymentRequirements"]["network"].clone();
             let payment = &body["paymentPayload"]["payload"];
-            let payer = payment["payer"].as_str().unwrap_or("0xpayer");
+            let signed = payment["authorization"].clone();
+            let payer = signed["from"].as_str().unwrap_or("SolanaPayer").to_owned();
+            let nonce = signed["nonce"].as_str().unwrap_or_default().to_owned();
+            let mode = payment["signature"].as_str().unwrap_or_default();
+            let tries = {
+                let mut calls = calls.lock().unwrap();
+                calls.push((kind, nonce.clone()));
+                calls.iter().filter(|call| **call == (kind, nonce.clone())).count()
+            };
             if kind == "verify" {
-                return Json(json!({ "isValid": valid, "payer": payer }));
+                return Json(json!({ "isValid": mode != "forged", "payer": payer }));
             }
-            let settled = calls.lock().unwrap().iter().filter(|call| *call == "settle").count();
-            match payment["settle"].as_str() {
-                Some("slow") => tokio::time::sleep(Duration::from_millis(400)).await,
-                Some("lost") if settled == 1 => return Json(json!({ "error": "timeout" })),
-                Some("lost") => return Json(json!({ "success": false, "errorReason": "nonce already used" })),
-                _ => {}
+            if mode == "slow" {
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
-            Json(json!({
-                "success": valid, "transaction": format!("0xsettled{}", payment["nonce"]), "network": network, "payer": payer,
-            }))
+            let (mut reply, spent) = settle_reply(mode, tries, &nonce);
+            chain.lock().unwrap().insert(nonce, (spent, signed));
+            reply["payer"] = payer.into();
+            reply["network"] = body["paymentRequirements"]["network"].clone();
+            Json(reply)
         })
     };
+    let spent = chain.clone();
+    let node = axum::routing::post(move |Json(body): Json<Value>| async move {
+        let params = &body["params"][0];
+        let state = |nonce: &str| spent.lock().unwrap().get(nonce).cloned().unwrap_or((Spent::No, Value::Null));
+        let result = match body["method"].as_str().unwrap() {
+            "eth_getBlockByNumber" => {
+                let number = params.as_str().unwrap().strip_prefix("0x").map_or(0x10000, |n| u64::from_str_radix(n, 16).unwrap());
+                json!({ "number": format!("{number:#x}"), "timestamp": format!("{:#x}", unix_now() - (0x10000 - number)) })
+            }
+            "eth_call" => {
+                let data = params["data"].as_str().unwrap();
+                let (spent, _) = state(&format!("0x{}", &data[data.len() - 64..]));
+                format!("0x{:064}", u8::from(spent != Spent::No)).into()
+            }
+            "eth_getLogs" if params["toBlock"] == "0x10000" => json!([{ "transactionHash": params["topics"][2] }]),
+            "eth_getLogs" => json!([]),
+            "eth_getTransactionReceipt" => match state(params.as_str().unwrap()) {
+                (Spent::No, _) => Value::Null,
+                (spent, signed) => {
+                    let word = |address: &Value| format!("0x{:0>64}", address.as_str().unwrap()[2..].to_ascii_lowercase());
+                    let elsewhere = json!(format!("0x{}", "99".repeat(20)));
+                    let to = if spent == Spent::Paid { &signed["to"] } else { &elsewhere };
+                    let value = signed["value"].as_str().unwrap().parse::<u64>().unwrap();
+                    let usdc = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+                    json!({ "logs": [
+                        { "address": usdc, "data": "0x", "topics": [
+                            "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5", word(&signed["from"]), signed["nonce"],
+                        ] },
+                        { "address": usdc, "data": format!("{value:#066x}"), "topics": [
+                            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", word(&signed["from"]), word(to),
+                        ] },
+                    ] })
+                }
+            },
+            method => panic!("unexpected {method}"),
+        };
+        Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+    });
     let app = Router::new()
         .route(
             "/supported",
@@ -642,6 +714,7 @@ async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
                 }] }))
             }),
         )
+        .route("/rpc", node)
         .route("/verify", answer("verify", calls.clone()))
         .route("/settle", answer("settle", calls.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -650,225 +723,408 @@ async fn mock_facilitator() -> (String, Arc<Mutex<Vec<String>>>) {
     (base, calls)
 }
 
-/// A gateway that sells its requests through a mock facilitator, whose calls are recorded.
-async fn start_x402() -> (String, Observed, Arc<Mutex<Vec<String>>>, tempfile::TempDir, tokio::task::JoinHandle<()>) {
-    let (facilitator, calls) = mock_facilitator().await;
-    let directory = tempfile::tempdir().unwrap();
-    let settings = directory.path().join("x402.json");
-    fs::write(
-        &settings,
-        json!({
-            "facilitator": facilitator, "testnet": true,
-            "prices_usd": { "keryx-t1": "0.02", "keryx-t2": "0.05" },
-            "pay_to": { "base": format!("0x{}", "ab".repeat(20)), "solana": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned())
-        .await
+#[derive(Clone, Copy, PartialEq)]
+enum Spent {
+    No,
+    Paid,
+    Elsewhere,
+}
+
+/// Reply to the `tries`-th settlement of a payment, and where its authorization stands after it.
+fn settle_reply(mode: &str, tries: usize, nonce: &str) -> (Value, Spent) {
+    let refused = |reason: &str, transaction: &str| json!({ "success": false, "transaction": transaction, "errorReason": reason });
+    let broke = refused("invalid_exact_evm_insufficient_balance", "");
+    match (mode, tries) {
+        ("broke", _) => (broke, Spent::No),
+        ("pending", _) => (refused("settlement_pending", nonce), Spent::Paid),
+        // No readable reply; on the chain only after a whole round of tries.
+        ("down", 1..=3) => (json!({ "error": "timeout" }), Spent::No),
+        ("down", _) => (json!({ "error": "timeout" }), Spent::Paid),
+        // The send call fails after the transaction left.
+        ("unsent", _) => (refused("invalid_exact_evm_transaction_failed", ""), Spent::Paid),
+        // No readable reply, then emptied by the payer.
+        ("drained", 1) => (json!({ "error": "timeout" }), Spent::No),
+        ("drained", _) => (broke, Spent::No),
+        // The payer spends the authorization first: the facilitator's transaction fails.
+        ("raced", 1) => (refused("transaction_failed", "0xreverted"), Spent::Elsewhere),
+        ("raced", _) => (refused("invalid_exact_evm_nonce_already_used", ""), Spent::Elsewhere),
+        _ => (json!({ "success": true, "transaction": nonce }), Spent::Paid),
+    }
+}
+
+type Calls = Arc<Mutex<Vec<(&'static str, String)>>>;
+
+/// A gateway that sells its requests through a mock facilitator.
+struct Shop {
+    base: String,
+    fixture: Fixture,
+    calls: Calls,
+    directory: tempfile::TempDir,
+    server: tokio::task::JoinHandle<()>,
+}
+
+const WAIT: Duration = Duration::from_secs(120);
+const PAYMENT_ID: &str = "pay_7d5d747be160e280504c099d984bcfe0";
+
+impl Drop for Shop {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Shop {
+    async fn open() -> Self {
+        let (facilitator, calls) = mock_facilitator().await;
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("x402.json");
+        fs::write(
+            &settings,
+            json!({
+                "facilitator": facilitator, "testnet": true, "rpc": { "base": format!("{facilitator}/rpc"), "solana": format!("{facilitator}/rpc") },
+                "prices_usd": { "keryx-t1": "0.02", "keryx-t2": "0.05" },
+                "pay_to": { "base": format!("0x{}", "ab".repeat(20)), "solana": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" },
+            })
+            .to_string(),
+        )
         .unwrap();
-    let seen = Observed::default();
-    let app = Gateway::router(
-        Fixture(seen.clone()),
-        Zeroizing::new(TEST_KEY.into()),
-        180_000_000,
-        web::Mode::Off,
-        Some(x402),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, seen, calls, directory, server)
+        let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned(), WAIT)
+            .await
+            .unwrap();
+        let fixture = Fixture::default();
+        let app = Gateway::router(
+            fixture.clone(),
+            Zeroizing::new(TEST_KEY.into()),
+            180_000_000,
+            web::Mode::Off,
+            Some(x402),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { base, fixture, calls, directory, server }
+    }
+
+    /// Asks `question` with a payment, or without one.
+    async fn ask(&self, question: &str, payment: Option<Value>, limit: Duration) -> reqwest::Result<reqwest::Response> {
+        let mut request = crate::relay_client()
+            .unwrap()
+            .post(format!("{}/chat/completions", self.base))
+            .timeout(limit)
+            .json(&json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": question }] }));
+        if let Some(payment) = payment {
+            request = request.header("PAYMENT-SIGNATURE", STANDARD.encode(payment.to_string()));
+        }
+        request.send().await
+    }
+
+    async fn accepts(&self) -> Value {
+        let unpaid = self.ask("Hello", None, WAIT).await.unwrap();
+        assert_eq!(unpaid.status(), StatusCode::PAYMENT_REQUIRED);
+        decoded(&unpaid, "payment-required")["accepts"].clone()
+    }
+
+    /// Sends a payment for the usual question, on Base, under an optional identifier.
+    async fn pay(&self, payload: Value, id: Option<&str>) -> reqwest::Response {
+        let payment = signed(&self.accepts().await[0], payload, id);
+        self.ask("Hello", Some(payment), WAIT).await.unwrap()
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.calls.lock().unwrap().iter().filter(|call| call.0 == kind).count()
+    }
+
+    /// Purchase key of each request that reached Keryx.
+    fn keys(&self) -> Vec<String> {
+        self.fixture.seen.lock().unwrap().iter().map(|seen| seen.3.clone()).collect()
+    }
+
+    fn last_key(&self) -> String {
+        self.keys().pop().unwrap()
+    }
+
+    fn unresolved(&self) -> usize {
+        fs::read_dir(self.directory.path().join("x402-settling")).unwrap().count()
+    }
+}
+
+fn decoded(response: &reqwest::Response, header: &str) -> Value {
+    serde_json::from_slice(&STANDARD.decode(&response.headers()[header]).unwrap()).unwrap()
+}
+
+async fn code(response: reqwest::Response) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+}
+
+static VALID_BEFORE: LazyLock<u64> = LazyLock::new(|| unix_now() + 300);
+
+/// A payment payload on Base, signed by `payer` with `nonce`; `mode` is for the mock facilitator.
+fn authorized(payer: &str, nonce: u8, mode: &str) -> Value {
+    json!({
+        "signature": mode,
+        "authorization": {
+            "from": format!("0x{}", payer.repeat(20)), "to": format!("0x{}", "ab".repeat(20)), "value": "50000",
+            "validAfter": "0", "validBefore": VALID_BEFORE.to_string(), "nonce": format!("0x{}", hex::encode([nonce; 32])),
+        },
+    })
+}
+
+fn signed(accepted: &Value, payload: Value, id: Option<&str>) -> Value {
+    let mut payment = json!({ "x402Version": 2, "accepted": accepted, "payload": payload });
+    if let Some(id) = id {
+        payment["extensions"] = json!({ "payment-identifier": { "info": { "required": false, "id": id } } });
+    }
+    payment
 }
 
 #[tokio::test]
 async fn x402_charges_after_the_answer_and_only_once() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let (base, seen, calls, _directory, server) = start_x402().await;
+    let shop = Shop::open().await;
     let client = crate::relay_client().unwrap();
-    let chat = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] });
-    let send = |signature: Option<String>, auth: Option<&str>| {
-        let mut request = client.post(format!("{base}/chat/completions")).json(&chat);
-        if let Some(signature) = signature {
-            request = request.header("PAYMENT-SIGNATURE", signature);
-        }
-        if let Some(auth) = auth {
-            request = request.bearer_auth(auth);
-        }
-        request.send()
-    };
-    let decode = |text: &str| -> Value { serde_json::from_slice(&STANDARD.decode(text).unwrap()).unwrap() };
 
     // The model list shows USD prices without a key.
-    let models: Value = client.get(format!("{base}/models")).send().await.unwrap().json().await.unwrap();
+    let models: Value = client.get(format!("{}/models", shop.base)).send().await.unwrap().json().await.unwrap();
     assert_eq!(models["data"][0]["keryx"]["price_usd"], "0.05");
 
     // No payment: 402 with the price on both networks.
-    let unpaid = send(None, None).await.unwrap();
+    let unpaid = shop.ask("Hello", None, WAIT).await.unwrap();
     assert_eq!(unpaid.status(), StatusCode::PAYMENT_REQUIRED);
-    let required = decode(unpaid.headers()["payment-required"].to_str().unwrap());
-    let accepts = required["accepts"].as_array().unwrap().clone();
+    let required = decoded(&unpaid, "payment-required");
+    let accepts = required["accepts"].as_array().unwrap();
     assert_eq!(required["x402Version"], 2);
-    assert_eq!(required["resource"]["url"], format!("{base}/chat/completions"));
-    assert_eq!(accepts.len(), 2);
+    assert_eq!(required["resource"]["url"], format!("{}/chat/completions", shop.base));
     assert_eq!(required["extensions"]["payment-identifier"]["info"], json!({ "required": false }));
-    assert!(accepts.iter().all(|a| a["amount"] == "50000" && a["scheme"] == "exact"));
+    assert_eq!(accepts.len(), 2);
+    assert!(accepts.iter().all(|a| a["amount"] == "50000" && a["scheme"] == "exact" && a["maxTimeoutSeconds"] == 300));
     assert_eq!(accepts[0]["network"], "eip155:84532");
     assert_eq!(accepts[1]["extra"]["feePayer"], "2wKupLR9q6wXYppw8Gr2NvWxKBUqm4PPJKkQfoxHDBg4");
 
-    let pay = |accepted: &Value, valid: bool, nonce: u32| {
-        STANDARD.encode(
-            json!({ "x402Version": 2, "accepted": accepted, "payload": { "valid": valid, "nonce": nonce } })
-                .to_string(),
-        )
-    };
-    // Underpaid: refused before the facilitator is asked.
+    // Underpaid, malformed or about to expire: refused before the facilitator is asked.
     let mut cheaper = accepts[0].clone();
     cheaper["amount"] = "1".into();
-    assert_eq!(send(Some(pay(&cheaper, true, 1)), None).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    let payment = signed(&cheaper, authorized("a1", 1, ""), None);
+    assert_eq!(shop.ask("Hello", Some(payment), WAIT).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(shop.pay(json!({ "valid": true }), None).await.status(), StatusCode::BAD_REQUEST);
+    let mut short = authorized("a1", 1, "");
+    for end in [WAIT.as_secs(), 5_000] {
+        short["authorization"]["validBefore"] = (unix_now() + end).to_string().into();
+        assert_eq!(shop.pay(short.clone(), None).await.status(), StatusCode::PAYMENT_REQUIRED);
+    }
+    assert_eq!(shop.count("verify"), 0);
     // Refused by the facilitator: nothing is run.
-    assert_eq!(send(Some(pay(&accepts[0], false, 2)), None).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
-    assert!(seen.lock().unwrap().is_empty());
-    assert_eq!(*calls.lock().unwrap(), ["verify"]);
+    assert_eq!(shop.pay(authorized("a1", 2, "forged"), None).await.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(shop.keys().is_empty());
+    assert_eq!((shop.count("verify"), shop.count("settle")), (1, 0));
 
-    // Paid: answered, then settled, with the receipt in PAYMENT-RESPONSE.
-    let paid = send(Some(pay(&accepts[1], true, 3)), None).await.unwrap();
+    // Paid on Solana: answered, then settled, with the receipt in PAYMENT-RESPONSE.
+    let transaction = STANDARD.encode(hex::decode(x402::proof::SETTLED_V1).unwrap());
+    let payment = signed(&accepts[1], json!({ "transaction": transaction }), None);
+    let paid = shop.ask("Hello", Some(payment.clone()), WAIT).await.unwrap();
     assert_eq!(paid.status(), StatusCode::OK);
-    let settlement = decode(paid.headers()["payment-response"].to_str().unwrap());
+    let settlement = decoded(&paid, "payment-response");
     assert_eq!(settlement["success"], true);
     assert_eq!(settlement["network"], "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
     let body: Value = paid.json().await.unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], TEST_REPLY);
-    assert_eq!(*calls.lock().unwrap(), ["verify", "verify", "settle"]);
+    assert_eq!((shop.count("verify"), shop.count("settle")), (2, 1));
 
     // The same payment again: the same Keryx request, not charged twice.
-    let again = send(Some(pay(&accepts[1], true, 3)), None).await.unwrap();
+    let again = shop.ask("Hello", Some(payment), WAIT).await.unwrap();
     assert_eq!(again.status(), StatusCode::OK);
-    assert_eq!(*calls.lock().unwrap(), ["verify", "verify", "settle"]);
-    let keys: Vec<String> = seen.lock().unwrap().iter().map(|seen| seen.3.clone()).collect();
+    assert_eq!((shop.count("verify"), shop.count("settle")), (2, 1));
+    let keys = shop.keys();
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], keys[1]);
     assert!(keys[0].starts_with("x402-"));
 
     // The operator's key still works without paying; a wrong key is refused.
-    assert_eq!(send(None, Some(TEST_KEY)).await.unwrap().status(), StatusCode::OK);
-    assert_eq!(send(None, Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(calls.lock().unwrap().len(), 3);
-    server.abort();
-}
-
-const PAYMENT_ID: &str = "pay_7d5d747be160e280504c099d984bcfe0";
-
-/// Sends the same question with a payment made of `payment`, under an optional identifier.
-async fn pay_x402(base: &str, payment: Value, id: Option<&str>) -> reqwest::Result<reqwest::Response> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let client = crate::relay_client().unwrap();
-    let chat = json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] });
-    let send = |signature: Option<String>| {
-        let mut request = client
-            .post(format!("{base}/chat/completions"))
-            .timeout(Duration::from_millis(if payment["settle"] == "slow" { 200 } else { 5000 }))
-            .json(&chat);
-        if let Some(signature) = signature {
-            request = request.header("PAYMENT-SIGNATURE", signature);
-        }
-        request.send()
-    };
-    let unpaid = send(None).await?;
-    let required: Value =
-        serde_json::from_slice(&STANDARD.decode(&unpaid.headers()["payment-required"]).unwrap()).unwrap();
-    let mut payload = json!({ "x402Version": 2, "accepted": required["accepts"][0], "payload": payment });
-    if let Some(id) = id {
-        payload["extensions"] = json!({ "payment-identifier": { "info": { "required": false, "id": id } } });
+    for (key, status) in [(TEST_KEY, StatusCode::OK), ("wrong", StatusCode::UNAUTHORIZED)] {
+        let reply = client
+            .post(format!("{}/chat/completions", shop.base))
+            .bearer_auth(key)
+            .json(&json!({ "model": "keryx-t2", "messages": [{ "role": "user", "content": "Hello" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status);
     }
-    send(Some(STANDARD.encode(payload.to_string()))).await
-}
-
-fn count(calls: &Mutex<Vec<String>>, kind: &str) -> usize {
-    calls.lock().unwrap().iter().filter(|call| *call == kind).count()
+    assert_eq!(shop.count("settle"), 1);
 }
 
 #[tokio::test]
 async fn a_payment_identifier_makes_a_newly_signed_retry_free() {
-    let (base, seen, calls, _directory, server) = start_x402().await;
-    let key = |index: usize| seen.lock().unwrap()[index].3.clone();
-    let last = || seen.lock().unwrap().last().unwrap().3.clone();
-    let first = pay_x402(&base, json!({ "valid": true, "nonce": 1, "payer": "0xABCD" }), Some(PAYMENT_ID)).await.unwrap();
+    let shop = Shop::open().await;
+    let first = shop.pay(authorized("AB", 1, ""), Some(PAYMENT_ID)).await;
     assert_eq!(first.status(), StatusCode::OK);
     let receipt = first.headers()["payment-response"].clone();
+    let purchase = shop.last_key();
 
     // A new payment under the same identifier is checked but not collected.
-    let retry = pay_x402(&base, json!({ "valid": true, "nonce": 2, "payer": "0xabcd" }), Some(PAYMENT_ID)).await.unwrap();
+    let retry = shop.pay(authorized("ab", 2, ""), Some(PAYMENT_ID)).await;
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(retry.headers()["payment-response"], receipt);
-    assert_eq!((count(&calls, "verify"), count(&calls, "settle")), (2, 1));
-    assert_eq!(key(0), key(1));
+    assert_eq!((shop.count("verify"), shop.count("settle")), (2, 1));
+    assert_eq!(shop.last_key(), purchase);
 
     // A payment that is not valid does not open another payer's answer.
-    let forged = pay_x402(&base, json!({ "valid": false, "nonce": 3, "payer": "0xabcd" }), Some(PAYMENT_ID)).await.unwrap();
-    assert_eq!(forged.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(shop.pay(authorized("ab", 3, "forged"), Some(PAYMENT_ID)).await.status(), StatusCode::PAYMENT_REQUIRED);
 
-    // A collected payment buys nothing more under another identifier, or under none.
+    // A collected payment buys nothing under another identifier, or under none.
     for id in [Some("pay_another_identifier"), None] {
-        let spent = pay_x402(&base, json!({ "valid": true, "nonce": 1, "payer": "0xABCD" }), id).await.unwrap();
-        assert_eq!(spent.status(), StatusCode::OK);
-        assert_eq!(last(), key(0));
+        let spent = shop.pay(authorized("AB", 1, ""), id).await;
+        assert_eq!(code(spent).await, (409, "payment_reused".to_owned()));
     }
-    assert_eq!(count(&calls, "settle"), 1);
+    assert_eq!((shop.keys().len(), shop.count("settle")), (2, 1));
 
     // Another payer, another identifier or no identifier is another purchase.
     for (nonce, payer, id) in [
-        (4, "0xother", Some(PAYMENT_ID)),
-        (5, "0xabcd", Some("pay_another_identifier")),
-        (6, "0xabcd", None),
+        (4, "cd", Some(PAYMENT_ID)),
+        (5, "ab", Some("pay_another_identifier")),
+        (6, "ab", None),
     ] {
-        let other = pay_x402(&base, json!({ "valid": true, "nonce": nonce, "payer": payer }), id).await.unwrap();
-        assert_eq!(other.status(), StatusCode::OK);
-        assert_ne!(last(), key(0));
+        assert_eq!(shop.pay(authorized(payer, nonce, ""), id).await.status(), StatusCode::OK);
+        assert_ne!(shop.last_key(), purchase);
     }
-    assert_eq!(count(&calls, "settle"), 4);
+    assert_eq!(shop.count("settle"), 4);
 
-    let invalid = pay_x402(&base, json!({ "valid": true, "nonce": 7 }), Some("short")).await.unwrap();
-    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    server.abort();
+    assert_eq!(shop.pay(authorized("ab", 7, ""), Some("short")).await.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn a_client_that_leaves_during_settlement_is_charged_once() {
-    let (base, _seen, calls, _directory, server) = start_x402().await;
-    let dropped = pay_x402(&base, json!({ "valid": true, "nonce": 1, "settle": "slow" }), Some(PAYMENT_ID)).await;
-    assert!(dropped.unwrap_err().is_timeout());
-    assert_eq!(count(&calls, "settle"), 1);
-    // Both retries arrive while the first settlement is still running.
+async fn one_authorization_is_one_purchase_however_it_is_written() {
+    let shop = Shop::open().await;
     let (a, b) = tokio::join!(
-        pay_x402(&base, json!({ "valid": true, "nonce": 2 }), Some(PAYMENT_ID)),
-        pay_x402(&base, json!({ "valid": true, "nonce": 3 }), Some(PAYMENT_ID)),
+        shop.pay(authorized("ab", 1, ""), None),
+        shop.pay(authorized("AB", 1, "other signature"), None),
     );
-    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+    let keys = shop.keys();
+    assert_eq!((keys.len(), shop.count("settle")), (2, 1));
+    assert_eq!(keys[0], keys[1]);
+    // Nothing can be added to it, whatever network it claims.
+    let accepts = shop.accepts().await;
+    let transaction = STANDARD.encode(hex::decode(x402::proof::SETTLED_V1).unwrap());
+    let mut both = authorized("ab", 2, "");
+    both["transaction"] = transaction.into();
+    for accepted in [&accepts[0], &accepts[1]] {
+        let payment = signed(accepted, both.clone(), None);
+        assert_eq!(shop.ask("Hello", Some(payment), WAIT).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(shop.keys().len(), 2);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_is_still_charged_and_only_once() {
+    let shop = Shop::open().await;
+    let accepts = shop.accepts().await;
+    // Leaves while Keryx is answering.
+    let payment = signed(&accepts[0], authorized("ab", 1, ""), Some(PAYMENT_ID));
+    let left = shop.ask("Think slowly", Some(payment), Duration::from_millis(150)).await;
+    assert!(left.unwrap_err().is_timeout());
+    assert_eq!(shop.count("settle"), 0);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(shop.count("settle"), 1);
+    let retry = signed(&accepts[0], authorized("ab", 2, ""), Some(PAYMENT_ID));
+    assert_eq!(shop.ask("Think slowly", Some(retry), WAIT).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(shop.count("settle"), 1);
+
+    // Leaves while the payment is being collected; two retries arrive before it is.
+    let other = Some("pay_another_identifier");
+    let payment = signed(&accepts[0], authorized("ab", 3, "slow"), other);
+    let left = shop.ask("Hello", Some(payment), Duration::from_millis(200)).await;
+    assert!(left.unwrap_err().is_timeout());
+    let (a, b) = tokio::join!(
+        shop.pay(authorized("ab", 4, ""), other),
+        shop.pay(authorized("ab", 5, ""), other),
+    );
     assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
     assert_eq!(a.headers()["payment-response"], b.headers()["payment-response"]);
-    assert_eq!(count(&calls, "settle"), 1);
-    server.abort();
+    assert_eq!(shop.count("settle"), 2);
 }
 
 #[tokio::test]
 async fn an_unconfirmed_settlement_is_never_replaced_by_a_new_payment() {
-    let (base, _seen, calls, directory, server) = start_x402().await;
-    let lost = pay_x402(&base, json!({ "valid": true, "nonce": 1, "settle": "lost" }), Some(PAYMENT_ID)).await.unwrap();
-    assert_eq!(lost.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(lost.json::<Value>().await.unwrap()["error"]["code"], "settlement_unconfirmed");
-    assert_eq!(fs::read_dir(directory.path().join("x402-settling")).unwrap().count(), 1);
+    // Announced as pending: found on the chain, and given with its receipt.
+    let shop = Shop::open().await;
+    let pending = shop.pay(authorized("ab", 1, "pending"), Some(PAYMENT_ID)).await;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let nonce = |byte: u8| format!("0x{}", hex::encode([byte; 32]));
+    let receipt = decoded(&pending, "payment-response");
+    assert_eq!((&receipt["success"], &receipt["transaction"]), (&json!(true), &json!(nonce(1))));
+    assert_eq!(shop.pay(authorized("ab", 2, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
+    assert_eq!((shop.count("settle"), shop.unresolved()), (1, 0));
 
-    // The first payment is tried again, not the new one: the mock would accept the new one.
-    let retry = pay_x402(&base, json!({ "valid": true, "nonce": 2 }), Some(PAYMENT_ID)).await.unwrap();
-    assert_eq!(retry.status(), StatusCode::OK);
-    assert!(!retry.headers().contains_key("payment-response"));
-    assert_eq!(count(&calls, "settle"), 2);
-    assert_eq!(fs::read_dir(directory.path().join("x402-settling")).unwrap().count(), 0);
+    // Said to have failed, and collected all the same.
+    let shop = Shop::open().await;
+    let unsent = shop.pay(authorized("ab", 1, "unsent"), Some(PAYMENT_ID)).await;
+    assert_eq!(decoded(&unsent, "payment-response")["transaction"], nonce(1));
+    assert_eq!((shop.count("settle"), shop.unresolved()), (1, 0));
 
-    let again = pay_x402(&base, json!({ "valid": true, "nonce": 3 }), Some(PAYMENT_ID)).await.unwrap();
-    assert_eq!(again.status(), StatusCode::OK);
-    assert_eq!(count(&calls, "settle"), 2);
-    server.abort();
+    // No reply at all: the new payment is not used, the first one is found on the chain.
+    let shop = Shop::open().await;
+    let down = shop.pay(authorized("ab", 1, "down"), Some(PAYMENT_ID)).await;
+    assert_eq!(code(down).await, (502, "settlement_unconfirmed".to_owned()));
+    assert_eq!((shop.count("settle"), shop.unresolved()), (4, 1));
+    let retry = shop.pay(authorized("ab", 2, ""), Some(PAYMENT_ID)).await;
+    assert_eq!(decoded(&retry, "payment-response")["transaction"], nonce(1));
+    assert_eq!((shop.count("settle"), shop.unresolved()), (4, 0));
+
+    // No reply, then a payer without funds: not on the chain, so no answer and no other payment.
+    let shop = Shop::open().await;
+    for byte in [1, 2] {
+        let withheld = shop.pay(authorized("ab", byte, "drained"), Some(PAYMENT_ID)).await;
+        assert_eq!(code(withheld).await, (502, "settlement_unconfirmed".to_owned()));
+    }
+    assert!(shop.calls.lock().unwrap().iter().filter(|call| call.0 == "settle").all(|call| call.1 == nonce(1)));
+}
+
+#[tokio::test]
+async fn a_payment_spent_elsewhere_buys_nothing() {
+    let shop = Shop::open().await;
+    for _ in 0..2 {
+        let raced = shop.pay(authorized("ab", 1, "raced"), Some(PAYMENT_ID)).await;
+        assert_eq!(code(raced).await, (402, "payment_not_settled".to_owned()));
+    }
+    // The saved answer is still for sale, once.
+    let paid = shop.pay(authorized("ab", 2, ""), Some(PAYMENT_ID)).await;
+    assert_eq!(decoded(&paid, "payment-response")["transaction"], format!("0x{}", hex::encode([2; 32])));
+    assert_eq!(shop.pay(authorized("ab", 3, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
+    assert!(!shop.calls.lock().unwrap().contains(&("settle", format!("0x{}", hex::encode([3; 32])))));
+}
+
+#[tokio::test]
+async fn a_receipt_covers_only_the_request_it_paid_for() {
+    let shop = Shop::open().await;
+    assert_eq!(shop.pay(authorized("ab", 1, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
+    shop.fixture.expired.store(true, Ordering::SeqCst);
+    // The spent payment starts no new request.
+    let spent = shop.pay(authorized("ab", 1, ""), Some(PAYMENT_ID)).await;
+    assert_eq!(code(spent).await, (409, "payment_spent".to_owned()));
+    assert_eq!((shop.keys().len(), shop.count("settle")), (1, 1));
+    // A new one does, under the same identifier, and is collected.
+    assert_eq!(shop.pay(authorized("ab", 2, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
+    assert_eq!(shop.count("settle"), 2);
+}
+
+#[tokio::test]
+async fn a_payer_whose_answers_are_not_collected_is_refused() {
+    let shop = Shop::open().await;
+    // Several tries for one answer count once.
+    for nonce in [1, 2] {
+        let broke = shop.pay(authorized("ab", nonce, "broke"), Some(PAYMENT_ID)).await;
+        assert_eq!(code(broke).await, (402, "payment_not_settled".to_owned()));
+    }
+    shop.fixture.unique.store(true, Ordering::SeqCst);
+    for nonce in [3, 4] {
+        let broke = shop.pay(authorized("ab", nonce, "broke"), None).await;
+        assert_eq!(code(broke).await, (402, "payment_not_settled".to_owned()));
+    }
+    let made = shop.keys().len();
+    let refused = shop.pay(authorized("ab", 6, ""), None).await;
+    assert_eq!(code(refused).await, (403, "payer_refused".to_owned()));
+    assert_eq!(shop.keys().len(), made);
+    // The payer can still buy an answer it owes, which clears it.
+    assert_eq!(shop.pay(authorized("ab", 7, ""), Some(PAYMENT_ID)).await.status(), StatusCode::OK);
+    assert_eq!(shop.pay(authorized("cd", 5, ""), None).await.status(), StatusCode::OK);
 }

@@ -245,6 +245,19 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
         .err()
         .unwrap();
     assert_eq!(conflict.code, "idempotency_conflict");
+    assert!(second.keeps("stable-key").unwrap());
+    assert!(!second.keeps("other-key").unwrap());
+
+    // The daily counter survives a clock that steps back, and is never restarted when unreadable.
+    let counter = directory.path().join("gateway-spending.json");
+    assert_eq!(second.spending().unwrap().sompi, COST);
+    fs::write(&counter, json!({ "day": today() + 1, "sompi": 7 }).to_string()).unwrap();
+    assert_eq!(second.spending().unwrap().sompi, 7);
+    fs::write(&counter, json!({ "day": today() - 1, "sompi": 7 }).to_string()).unwrap();
+    assert_eq!(second.spending().unwrap().sompi, 0);
+    fs::write(&counter, "{").unwrap();
+    let unreadable = second.complete(input(PROMPT, COST), "other-key").await.err().unwrap();
+    assert_eq!(unreadable.code, "internal_error");
     assert_eq!(fixtures.utxo_reads.load(Ordering::SeqCst), 1);
     assert_eq!(
         *fixtures.submitted.lock().unwrap(),

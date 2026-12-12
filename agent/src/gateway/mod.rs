@@ -48,6 +48,8 @@ trait Backend: Send + Sync + 'static {
         input: RequestInput,
         idempotency_key: &str,
     ) -> impl Future<Output = Result<Completion, ApiError>> + Send;
+    /// Whether the request of this key is still kept.
+    fn keeps(&self, idempotency_key: &str) -> Result<bool, ApiError>;
 }
 
 #[derive(Deserialize)]
@@ -151,7 +153,8 @@ impl<B: Backend> Gateway<B> {
         match (access, &self.x402) {
             (Access::Pay, Some(x402)) => {
                 let url = x402::resource_url(headers, path);
-                let verified = x402.verify(headers, input.tier(), &url).await?;
+                let keeps = |key: &str| self.backend.keeps(key);
+                let verified = x402.verify(headers, input.tier(), &url, keeps).await?;
                 Ok((verified.key.clone(), Some(verified)))
             }
             _ => Ok((request_key(headers)?, None)),
@@ -159,9 +162,14 @@ impl<B: Backend> Gateway<B> {
     }
 
     /// Collects the payment of an answered x402 request and attaches its receipt.
-    async fn collect(&self, verified: Option<x402::Verified>, response: &mut Response) -> Result<(), ApiError> {
+    async fn collect(
+        &self,
+        verified: Option<x402::Verified>,
+        request_tx: &str,
+        response: &mut Response,
+    ) -> Result<(), ApiError> {
         if let (Some(verified), Some(x402)) = (verified, &self.x402) {
-            let settlement = x402.settle(&verified).await?;
+            let settlement = x402.settle(verified, request_tx).await?;
             if let Some(value) = x402::header(&settlement) {
                 response.headers_mut().insert(x402::RESPONSE_HEADER, value);
             }
@@ -210,6 +218,18 @@ impl<B: Backend> Gateway<B> {
             })?;
         Ok((completion, key))
     }
+}
+
+/// Runs `work`, to its end even if the client goes away when `paid`: an x402 request that was sent
+/// to Keryx is always collected.
+async fn to_the_end(
+    paid: bool,
+    work: impl Future<Output = Result<Response, ApiError>> + Send + 'static,
+) -> Result<Response, ApiError> {
+    if !paid {
+        return work.await;
+    }
+    tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
 fn unix_now() -> u64 {
@@ -267,6 +287,22 @@ async fn chat_completion<B: Backend>(
     let (key, verified) = gateway
         .admit(&access, &headers, &input, "/v1/chat/completions")
         .await?;
+    to_the_end(
+        verified.is_some(),
+        answer_chat(gateway, key, verified, model, input, stream, tools),
+    )
+    .await
+}
+
+async fn answer_chat<B: Backend>(
+    gateway: Arc<Gateway<B>>,
+    key: String,
+    verified: Option<x402::Verified>,
+    model: String,
+    input: RequestInput,
+    stream: bool,
+    tools: Option<tools::ToolPlan>,
+) -> Result<Response, ApiError> {
     let (completion, key) = gateway.run(key, input).await?;
     let created = unix_now();
     let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
@@ -349,7 +385,9 @@ async fn chat_completion<B: Backend>(
         }))
         .into_response()
     };
-    gateway.collect(verified, &mut response).await?;
+    gateway
+        .collect(verified, &completion.receipt.request_transaction_id, &mut response)
+        .await?;
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -372,6 +410,21 @@ async fn decide<B: Backend>(
         )
     })?;
     let decide::DecideInput { model, input } = request.into_input(gateway.max_cost)?;
+    let (key, verified) = gateway.admit(&access, &headers, &input, "/v1/decide").await?;
+    to_the_end(
+        verified.is_some(),
+        answer_decision(gateway, key, verified, model, input),
+    )
+    .await
+}
+
+async fn answer_decision<B: Backend>(
+    gateway: Arc<Gateway<B>>,
+    key: String,
+    verified: Option<x402::Verified>,
+    model: String,
+    input: RequestInput,
+) -> Result<Response, ApiError> {
     let options = input.decision.as_ref().map(|decision| {
         decision
             .options
@@ -380,7 +433,6 @@ async fn decide<B: Backend>(
             .collect::<Vec<_>>()
     });
     let kind = input.decision.as_ref().map(|decision| decision.kind);
-    let (key, verified) = gateway.admit(&access, &headers, &input, "/v1/decide").await?;
     let (completion, key) = gateway.run(key, input).await?;
     let request_tx = &completion.receipt.request_transaction_id;
     let (selected, options) = completion
@@ -400,7 +452,9 @@ async fn decide<B: Backend>(
         "keryx": completion.receipt,
     }))
     .into_response();
-    gateway.collect(verified, &mut response).await?;
+    gateway
+        .collect(verified, &completion.receipt.request_transaction_id, &mut response)
+        .await?;
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -676,7 +730,11 @@ pub async fn run_gateway() -> anyhow::Result<()> {
             let data_dir = std::path::PathBuf::from(
                 env::var_os("KERYX_AGENT_DATA_DIR").expect("checked above"),
             );
-            Some(x402::X402::load(&path, data_dir).await?)
+            ensure!(
+                daily_limit.is_some(),
+                "set KERYX_GATEWAY_DAILY_LIMIT_SOMPI to accept x402 payments: it caps what unpaid requests can cost"
+            );
+            Some(x402::X402::load(&path, data_dir, Duration::from_secs(wait)).await?)
         }
         Err(_) => None,
     };
