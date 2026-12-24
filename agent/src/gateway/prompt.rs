@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use super::{ApiError, language, web};
-use crate::RequestInput;
+use crate::{RequestInput, budget};
+use keryx_consensus_core::config::params::Lineup;
 
 /// Room kept in the prompt budget for the date line.
 pub(super) const DATE_RESERVE: usize = 256;
@@ -21,10 +22,10 @@ pub(crate) struct Augment {
 /// Whether a chat prompt is sure to fit its model with all that is added to it, since a token is at
 /// least one byte. Asked of clients who pay per request: a prompt made to be dropped by the miners
 /// would cost the operator its price.
-pub(super) fn surely_fits(input: &RequestInput) -> bool {
+pub(super) fn surely_fits(input: &RequestInput, lineup: Lineup) -> bool {
     let web = input.augment.as_ref().is_some_and(|augment| augment.web_query.is_some());
     let added = DATE_RESERVE + if web { web::BUDGET_BYTES + DATE_RESERVE } else { 0 };
-    input.decision.is_some() || input.prompt.len() + added <= crate::prompt_tokens(input.tier, input.max_tokens)
+    input.decision.is_some() || input.prompt.len() + added <= budget::prompt_tokens(input.tier, input.max_tokens, lineup)
 }
 
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
@@ -116,12 +117,13 @@ pub(super) async fn finish(
     input: &mut RequestInput,
     client: &Client,
     endpoint: &str,
+    lineup: Lineup,
 ) -> Result<Option<Vec<web::Source>>, ApiError> {
     let Some(augment) = input.augment.take() else {
         return Ok(None);
     };
-    let limit = crate::chat_prompt_limit(input.tier, input.max_tokens);
-    let tokens = crate::prompt_tokens(input.tier, input.max_tokens);
+    let limit = budget::chat_prompt_limit(input.tier, input.max_tokens, lineup);
+    let tokens = budget::prompt_tokens(input.tier, input.max_tokens, lineup);
     let date = date_line(now_secs());
     let mut head = date.clone();
     let mut tail = String::new();
@@ -130,7 +132,7 @@ pub(super) async fn finish(
         let reply = language::reply_line(&augment.question);
         let fixed = input.prompt.len() + date.len() + GUIDANCE.len() + reply.len() + 2;
         // Web text is counted as if each byte were a token.
-        let left = tokens.saturating_sub(crate::token_estimate(&input.prompt) + fixed - input.prompt.len() + DATE_RESERVE);
+        let left = tokens.saturating_sub(budget::token_estimate(&input.prompt, lineup) + fixed - input.prompt.len() + DATE_RESERVE);
         let cap = web::BUDGET_BYTES.min(limit.saturating_sub(fixed + DATE_RESERVE)).min(left);
         if cap < web::MIN_BYTES && augment.web_required {
             return Err(ApiError::invalid("The conversation leaves no room for web results."));
@@ -212,7 +214,7 @@ mod tests {
         let client = crate::relay_client().unwrap();
         let mut plain = chat("Bonjour, quelle heure est-il ?", None, false);
         assert_eq!(
-            finish(&mut plain, &client, "http://127.0.0.1:1")
+            finish(&mut plain, &client, "http://127.0.0.1:1", Lineup::H18)
                 .await
                 .unwrap(),
             None
@@ -226,7 +228,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            finish(&mut failed, &client, "http://127.0.0.1:1")
+            finish(&mut failed, &client, "http://127.0.0.1:1", Lineup::H18)
                 .await
                 .unwrap(),
             Some(Vec::new())
@@ -238,7 +240,7 @@ mod tests {
             Some("cours de l'or"),
             true,
         );
-        let refused = finish(&mut required, &client, "http://127.0.0.1:1")
+        let refused = finish(&mut required, &client, "http://127.0.0.1:1", Lineup::H18)
             .await
             .err()
             .unwrap();
@@ -249,7 +251,7 @@ mod tests {
             Some("cours de l'or"),
             true,
         );
-        assert!(finish(&mut required, &client, &empty).await.is_err());
+        assert!(finish(&mut required, &client, &empty, Lineup::H18).await.is_err());
 
         let url = fake_relay(serde_json::json!({
             "engine": "test", "fetchedAt": "2026-12-04T10:47:30.218Z", "query": "cours de l'or",
@@ -261,7 +263,7 @@ mod tests {
             Some("cours de l'or"),
             true,
         );
-        let sources = finish(&mut found, &client, &url).await.unwrap().unwrap();
+        let sources = finish(&mut found, &client, &url, Lineup::H19).await.unwrap().unwrap();
         assert_eq!(sources[0].url, "https://example.com/or");
         assert!(found.prompt.contains(
             "WEB SEARCH RESULTS — today is Fri, 04 Dec 2026 (2026-12-04). Fetched at 2026-12-04T10:47:30Z for the query \"cours de l'or\"."

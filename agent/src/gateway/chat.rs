@@ -1,5 +1,8 @@
-use crate::{RequestInput, content_guard};
-use keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
+use crate::{RequestInput, budget, content_guard};
+use keryx_consensus_core::{
+    collateral::AI_REQUEST_MAX_TOKENS_CAP,
+    config::params::{Lineup, is_decision_model},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -191,6 +194,7 @@ impl ChatRequest {
         self,
         max_cost: u64,
         web_mode: web::Mode,
+        lineup: Lineup,
     ) -> Result<ChatInput, ApiError> {
         if self.n.is_some_and(|count| count != 1) {
             return Err(ApiError::invalid("Only one response is supported."));
@@ -200,13 +204,7 @@ impl ChatRequest {
                 return Err(ApiError::unsupported(name));
             }
         }
-        let tier = self
-            .model
-            .strip_prefix("keryx-t")
-            .and_then(|suffix| match suffix.as_bytes() {
-                [byte @ b'2'..=b'7'] => Some(byte - b'0'),
-                _ => None,
-            })
+        let tier = super::served_tier(&self.model, lineup, |id| !is_decision_model(id, lineup))
             .ok_or_else(ApiError::model_not_found)?;
         let tokens = match (self.max_tokens, self.max_completion_tokens) {
             (Some(old), Some(new)) if old != new => {
@@ -333,7 +331,7 @@ impl ChatRequest {
                 transcript.as_str()
             ))
         };
-        if !crate::chat_prompt_fits(&prompt, tier, tokens, prompt::DATE_RESERVE) {
+        if !budget::chat_prompt_fits(&prompt, tier, tokens, prompt::DATE_RESERVE, lineup) {
             return Err(ApiError::invalid(
                 "The formatted conversation exceeds the model context.",
             ));

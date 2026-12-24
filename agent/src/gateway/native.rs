@@ -1,15 +1,17 @@
 use crate::{
     AnswerContent, Config, LocalRequest, RelayStatus, RequestInput, answer_content, decrypt,
-    node::{Broadcast, ChangeMaturing, Node, request_model},
+    node::{Broadcast, ChangeMaturing, Node, OverBudget, request_model},
     relay_body, relay_client, response_status,
     store::{self, Store},
 };
 use axum::http::StatusCode;
 use keryx_consensus_core::{
     config::params::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID,
-        GLM_5_3_FLASH_MODEL_ID, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, LING_3_2_AIR_MODEL_ID,
-        Params, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
+        CERNO_27B_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+        GEMMA_4_26B_A4B_MODEL_ID, GEMMA_4_26B_A4B_SMALL_MODEL_ID, GLIDE_9B_MODEL_ID,
+        GLM_5_3_FLASH_MODEL_ID, INKLING_2_MINI_MODEL_ID, INKLING_2_MINI_Q6_MODEL_ID,
+        KEV_4B_MODEL_ID, LING_3_2_AIR_MODEL_ID, Lineup, Params, QWEN3_8_27B_TURBO_MODEL_ID,
+        QWEN4_35B_A3B_MODEL_ID, is_decision_model,
     },
     subnets::SUBNETWORK_ID_AI_RESPONSE,
 };
@@ -24,7 +26,10 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
-    sync::{Mutex as SyncMutex, PoisonError},
+    sync::{
+        Mutex as SyncMutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -62,6 +67,11 @@ const MODEL_NAMES: &[([u8; 32], &str)] = &[
     (LING_3_2_AIR_MODEL_ID, "Ling-3.2-air"),
     (GLM_5_3_FLASH_MODEL_ID, "GLM-5.3-Flash"),
     (DEEPSEEK_V4_1_FLASH_MODEL_ID, "DeepSeek-V4.1-Flash"),
+    (GEMMA_4_26B_A4B_SMALL_MODEL_ID, "Gemma-4-26B-A4B"),
+    (CERNO_27B_MODEL_ID, "Cerno-27B"),
+    (INKLING_2_MINI_Q6_MODEL_ID, "Inkling-2-Mini"),
+    (QWEN4_35B_A3B_MODEL_ID, "Qwen4-35B-A3B"),
+    (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "DeepSeek-V4.1-Flash-1214"),
 ];
 
 pub(super) struct NativeBackend {
@@ -73,6 +83,8 @@ pub(super) struct NativeBackend {
     relay: Option<String>,
     client: Client,
     prepare_lock: Mutex<()>,
+    /// Set once the H19 lineup was seen: it is the last one, and needs no other look.
+    h19_seen: AtomicBool,
     /// Held while the spending counter is read and replaced.
     spending_lock: SyncMutex<()>,
     /// Until when no new request is signed, after Keryx said that it takes none, and the pause used.
@@ -139,6 +151,7 @@ impl NativeBackend {
             relay,
             client,
             prepare_lock: Mutex::new(()),
+            h19_seen: AtomicBool::new(false),
             spending_lock: SyncMutex::default(),
             paused_until: SyncMutex::default(),
             wait,
@@ -214,7 +227,14 @@ impl NativeBackend {
     /// outcome is left to the wait for an answer, and to a retry with the same key.
     async fn broadcast(&self, request: &LocalRequest, fresh: bool) -> Result<(), ApiError> {
         let day = today();
-        match self.node.submit(&request.transaction).await {
+        let outcome = self.node.submit(&request.transaction).await;
+        if matches!(outcome, Broadcast::Sent | Broadcast::Unknown)
+            && let Err(error) = self.node.submit_parts(request).await
+            && fresh
+        {
+            eprintln!("keryx-gateway: request {}: {error:#}", request.transaction_id);
+        }
+        match outcome {
             Broadcast::Paused => {
                 if !fresh {
                     // It may have been sent before the pause: its answer is still looked for.
@@ -300,13 +320,6 @@ impl NativeBackend {
             } else {
                 ApiError::model_not_found
             })?;
-        if model.cost_sompi > input.max_cost {
-            return Err(ApiError::new(
-                StatusCode::PAYMENT_REQUIRED,
-                "spending_limit",
-                "This model exceeds the configured request spending limit.",
-            ));
-        }
         if model.eligible_miners == 0 {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -319,7 +332,9 @@ impl NativeBackend {
         store::prune(&self.data_dir.join("gateway-answers"), store::RETENTION);
         store::prune(&self.data_dir.join("gateway-cursors"), store::RETENTION);
         let web_sources =
-            super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await?;
+            super::prompt::finish(&mut input, &self.client, &self.web_endpoint, self.lineup().await?)
+                .await?;
+        let request_limit = input.max_cost;
         // The store locks this wallet across processes. This guard serializes input selection and
         // durable writes within the gateway. It is let go while change matures.
         let (_guard, mut request) = loop {
@@ -331,16 +346,8 @@ impl NativeBackend {
                 eprintln!("keryx-gateway: the daily spending counter cannot be read: {error:#}");
                 ApiError::internal()
             })?;
-            if self
-                .daily_limit
-                .is_some_and(|limit| spent.sompi.saturating_add(model.cost_sompi) > limit)
-            {
-                return Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "daily_limit_reached",
-                    "The configured daily spending limit is reached.",
-                ));
-            }
+            let left = self.daily_limit.map_or(u64::MAX, |limit| limit.saturating_sub(spent.sompi));
+            input.max_cost = request_limit.min(left);
             let reserved = self
                 .store
                 .reserved(&self.network)
@@ -350,6 +357,22 @@ impl NativeBackend {
                 Err(error) if error.downcast_ref::<ChangeMaturing>().is_some() => {
                     drop(guard);
                     sleep(CHANGE_POLL).await;
+                }
+                Err(error) if error.downcast_ref::<OverBudget>().is_some() => {
+                    let over = error.downcast_ref::<OverBudget>().map_or(0, |over| over.cost);
+                    return Err(if over > request_limit {
+                        ApiError::new(
+                            StatusCode::PAYMENT_REQUIRED,
+                            "spending_limit",
+                            "This request exceeds the configured request spending limit.",
+                        )
+                    } else {
+                        ApiError::new(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "daily_limit_reached",
+                            "The configured daily spending limit is reached.",
+                        )
+                    });
                 }
                 Err(error) => {
                     // The operator's log says why; the client gets the generic refusal.
@@ -433,7 +456,7 @@ impl NativeBackend {
         let secret =
             PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
         let request_id = request.transaction_id.as_bytes();
-        let decision = is_decision_model(&request.model_id().map_err(|_| ApiError::internal())?);
+        let decision = request.is_decision().map_err(|_| ApiError::internal())?;
         let mut low = match fs::read_to_string(self.cursor_path(request))
             .ok()
             .and_then(|text| text.trim().parse::<RpcHash>().ok())
@@ -472,7 +495,7 @@ impl NativeBackend {
                         continue;
                     };
                     let Some(content) =
-                        answer_content(decision, &plain).filter(|content| usable(content, options))
+                        answer_content(decision, plain).filter(|content| usable(content, options))
                     else {
                         continue;
                     };
@@ -504,7 +527,7 @@ impl NativeBackend {
         let secret =
             PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
         let request_id = request.transaction_id.as_bytes();
-        let decision = is_decision_model(&request.model_id().map_err(|_| ApiError::internal())?);
+        let decision = request.is_decision().map_err(|_| ApiError::internal())?;
         loop {
             for sealed in self
                 .node
@@ -518,7 +541,7 @@ impl NativeBackend {
                     continue;
                 };
                 if let Some(content) =
-                    answer_content(decision, &plain).filter(|content| usable(content, options))
+                    answer_content(decision, plain).filter(|content| usable(content, options))
                 {
                     return completion(request, content, None, sealed.block_hash);
                 }
@@ -554,19 +577,15 @@ impl NativeBackend {
         }
         let mut models = Vec::new();
         for model in catalog.models {
-            let tiers = match model.kind.as_str() {
-                "chat" => 2..=7,
-                "decision" => 0..=1,
-                _ => continue,
-            };
-            if !tiers.contains(&model.tier) {
-                continue;
-            }
-            let (_, id, reward) =
+            let (lineup, id, flat_reward) =
                 request_model(&self.params, catalog.virtual_daa_score, model.tier)
                     .map_err(|_| invalid_reply())?;
+            if model.kind != kind(&id, lineup) {
+                continue;
+            }
+            // From H19 the listed cost follows the rate and only informs: the node prices the request.
             if model.model_id != hex::encode(id)
-                || model.cost_sompi != reward + MIN_AI_REQUEST_PRIORITY_FEE
+                || flat_reward.is_some_and(|reward| model.cost_sompi != reward + MIN_AI_REQUEST_PRIORITY_FEE)
             {
                 return Err(invalid_reply());
             }
@@ -582,16 +601,10 @@ impl NativeBackend {
         if !self.params.h18_activation.is_active(daa) {
             return Ok(Vec::new());
         }
+        let lineup = Lineup::at(self.params.h18_activation, self.params.h19_activation, daa);
         Ok(tiers
             .into_iter()
-            .filter(|(tier, model, _, _)| {
-                if is_decision_model(model) {
-                    *tier <= 1
-                } else {
-                    (2..=7).contains(tier)
-                }
-            })
-            .map(|(tier, model, reward, miners)| ChatModel {
+            .map(|(tier, model, cost, miners)| ChatModel {
                 tier,
                 model_id: hex::encode(model),
                 name: MODEL_NAMES
@@ -599,13 +612,8 @@ impl NativeBackend {
                     .find(|(id, _)| *id == model)
                     .map_or("unknown", |(_, name)| name)
                     .to_owned(),
-                kind: if is_decision_model(&model) {
-                    "decision"
-                } else {
-                    "chat"
-                }
-                .to_owned(),
-                cost_sompi: reward + MIN_AI_REQUEST_PRIORITY_FEE,
+                kind: kind(&model, lineup).to_owned(),
+                cost_sompi: cost,
                 eligible_miners: miners,
             })
             .collect())
@@ -613,6 +621,15 @@ impl NativeBackend {
 }
 
 impl Backend for NativeBackend {
+    async fn lineup(&self) -> Result<Lineup, ApiError> {
+        if self.h19_seen.load(Ordering::Relaxed) {
+            return Ok(Lineup::H19);
+        }
+        let lineup = self.node.lineup().await.map_err(node_error)?;
+        self.h19_seen.store(lineup == Lineup::H19, Ordering::Relaxed);
+        Ok(lineup)
+    }
+
     fn keeps(&self, idempotency_key: &str) -> Result<bool, ApiError> {
         self.store
             .prepared(&saved_key(idempotency_key))
@@ -683,6 +700,10 @@ impl Backend for NativeBackend {
         }
         result.map_err(|error| error.for_transaction(&id))
     }
+}
+
+fn kind(model: &[u8; 32], lineup: Lineup) -> &'static str {
+    if is_decision_model(model, lineup) { "decision" } else { "chat" }
 }
 
 /// Whether an opened answer can be returned: a decision must score each option once. An answer

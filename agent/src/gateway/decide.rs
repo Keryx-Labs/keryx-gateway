@@ -1,3 +1,4 @@
+use keryx_consensus_core::config::params::{Lineup, is_decision_model};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -31,13 +32,10 @@ pub(super) struct DecideInput {
 }
 
 impl DecideRequest {
-    pub(super) fn into_input(self, max_cost: u64) -> Result<DecideInput, ApiError> {
+    pub(super) fn into_input(self, max_cost: u64, lineup: Lineup) -> Result<DecideInput, ApiError> {
         let model = self.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        let tier = match model.as_str() {
-            "keryx-t0" => 0,
-            "keryx-t1" => 1,
-            _ => return Err(ApiError::decision_model_not_found()),
-        };
+        let tier = super::served_tier(&model, lineup, |id| is_decision_model(id, lineup))
+            .ok_or_else(ApiError::decision_model_not_found)?;
         let options = match (self.kind, self.options) {
             (_, Some(options)) => options,
             (DecisionKind::YesNo, None) => ["false", "true"]
@@ -55,7 +53,7 @@ impl DecideRequest {
             options,
         };
         decision
-            .check(crate::decision_prompt_limit(tier))
+            .check(tier, lineup)
             .map_err(ApiError::invalid)?;
         let input = RequestInput {
             tier,

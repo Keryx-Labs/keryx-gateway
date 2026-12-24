@@ -30,7 +30,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
 const NETWORK: &str = "testnet-10";
-const H18_DAA: u64 = 3_200;
+const H18_DAA: u64 = 2_000;
 const COST: u64 = 180_000_000;
 const MINER_KEY: [u8; 32] = [7; 32];
 const PROMPT: &str = "A synthetic H18 chat prompt.";
@@ -157,6 +157,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
         pay_to_address_script(&wallet.address),
         1,
         false,
+        None,
     );
     let fixtures = Arc::new(Fixtures {
         utxo: RpcUtxosByAddressesEntry {

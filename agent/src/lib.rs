@@ -1,3 +1,4 @@
+mod budget;
 mod content_guard;
 mod decision;
 mod deposit;
@@ -6,7 +7,7 @@ mod node;
 mod store;
 
 use anyhow::{Context, Result, bail, ensure};
-use keryx_consensus_core::config::params::is_decision_model;
+use keryx_consensus_core::config::params::{Lineup, is_decision_model};
 use keryx_inference::{AiRequestPayload, PrivateRequestSecret, open_response};
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_wrpc_client::prelude::{NetworkId, NetworkType, WrpcEncoding};
@@ -23,6 +24,9 @@ use node::Node;
 use store::Store;
 
 const USAGE: &str = "keryx-agent init\nkeryx-agent prepare TIER PROMPT_FILE MAX_COST_SOMPI [MAX_TOKENS]\nkeryx-agent prepare-decision TIER DECISION_JSON_FILE MAX_COST_SOMPI\nkeryx-agent export TRANSACTION_ID\nkeryx-agent submit TRANSACTION_ID\nkeryx-agent result TRANSACTION_ID";
+
+/// Largest prompt or decision read from a file or the standard input.
+const MAX_INPUT_LEN: u64 = 1 << 20;
 
 struct Config {
     network: NetworkId,
@@ -65,65 +69,6 @@ impl Config {
     }
 }
 
-/// Bytes per token in tenths, for ordinary text.
-const BYTES_PER_TOKEN_X10: usize = 23;
-
-/// Tokens left for the prompt of `tier` under `max_tokens`.
-pub(crate) fn prompt_tokens(tier: u8, max_tokens: u32) -> usize {
-    keryx_consensus_core::config::params::safe_prompt_len(
-        tier,
-        max_tokens,
-        keryx_consensus_core::config::params::Lineup::H18,
-    )
-    .unwrap_or_default() as usize
-}
-
-/// Longest chat prompt, in bytes, sent for `tier` under `max_tokens`.
-pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
-    prompt_tokens(tier, max_tokens) * BYTES_PER_TOKEN_X10 / 10
-}
-
-/// Whether a chat prompt fits `tier` under `max_tokens`, with `reserve` bytes to spare. A miner
-/// drops a prompt over its context, after the request is paid.
-pub(crate) fn chat_prompt_fits(prompt: &str, tier: u8, max_tokens: u32, reserve: usize) -> bool {
-    prompt.len() + reserve <= chat_prompt_limit(tier, max_tokens)
-        && token_estimate(prompt) + reserve <= prompt_tokens(tier, max_tokens)
-}
-
-/// Tokens a text takes at most, or close to it, with any model of the lineup. Weights are measured
-/// on their tokenizers with random text of each kind.
-pub(crate) fn token_estimate(text: &str) -> usize {
-    let mut tenths = 0;
-    let mut chars = text.chars().peekable();
-    let mut previous = ' ';
-    while let Some(c) = chars.next() {
-        tenths += match c {
-            'a'..='z' if previous.is_ascii_alphabetic() => 5,
-            'A'..='Z' if previous.is_ascii_alphabetic() => 7,
-            ' ' if chars.peek().is_some_and(char::is_ascii_alphabetic) => 0,
-            ' ' if previous == ' ' => 3,
-            '\0'..='\x7f' => 10,
-            '\u{80}'..='\u{24f}' => 15,
-            '\u{250}'..='\u{7ff}' => 10,
-            '\u{3400}'..='\u{9fff}' => 21,
-            '\u{800}'..='\u{ffff}' => 27,
-            _ => 30,
-        };
-        previous = c;
-    }
-    tenths / 10
-}
-
-/// Longest encoded decision, in bytes, sent for the decision `tier`.
-pub(crate) fn decision_prompt_limit(tier: u8) -> usize {
-    keryx_consensus_core::config::params::safe_prompt_len(
-        tier,
-        0,
-        keryx_consensus_core::config::params::Lineup::H18,
-    )
-    .unwrap_or_default() as usize
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestInput {
@@ -164,6 +109,9 @@ pub(crate) struct LocalRequest {
     transaction: RpcTransaction,
     secret: Zeroizing<String>,
     cost_sompi: u64,
+    /// Sealed prompt sent beside the transaction, in order, when it does not fit in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<PromptPart>,
     #[serde(default)]
     prepare_key: Option<String>,
     #[serde(default)]
@@ -172,10 +120,16 @@ pub(crate) struct LocalRequest {
     web_sources: Option<Vec<gateway::WebSource>>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct PromptPart(#[serde(with = "hex::serde")] Vec<u8>);
+
 #[derive(Serialize)]
 struct PublicRequest<'a> {
     network: &'a str,
     transaction: &'a RpcTransaction,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    parts: &'a [PromptPart],
 }
 
 impl LocalRequest {
@@ -185,10 +139,16 @@ impl LocalRequest {
         Ok(payload.model_id)
     }
 
+    /// Whether the request went to a decision model of any lineup.
+    fn is_decision(&self) -> Result<bool> {
+        Ok(is_decision_model(&self.model_id()?, Lineup::H19))
+    }
+
     fn public(&self) -> PublicRequest<'_> {
         PublicRequest {
             network: &self.network,
             transaction: &self.transaction,
+            parts: &self.parts,
         }
     }
 }
@@ -231,7 +191,8 @@ enum AnswerContent {
 }
 
 /// Decoded plaintext of an answer without the token ids trailer: a decision, or chat text.
-fn answer_content(decision: bool, body: &[u8]) -> Option<AnswerContent> {
+fn answer_content(decision: bool, body: Vec<u8>) -> Option<AnswerContent> {
+    let body = &budget::inflate(body)[..];
     let (text, tokens) = match keryx_verifiable_inference::answer::decode(body) {
         Some((text, ids)) => (text, u32::try_from(ids.len()).ok()),
         None => (body, None),
@@ -252,7 +213,7 @@ fn decrypt(
     accept: impl Fn(&AnswerContent) -> bool,
 ) -> Result<Option<Answer>> {
     let secret = PrivateRequestSecret::from_hex(&request.secret)?;
-    let decision = is_decision_model(&request.model_id()?);
+    let decision = request.is_decision()?;
     for answer in &status.answers {
         if let Ok(body) = open_response(
             &secret,
@@ -260,7 +221,7 @@ fn decrypt(
             &answer.escrow_key.as_bytes(),
             &answer.encrypted_body,
         ) {
-            let Some(content) = answer_content(decision, &body).filter(&accept) else {
+            let Some(content) = answer_content(decision, body).filter(&accept) else {
                 continue;
             };
             return Ok(Some(Answer {
@@ -351,7 +312,7 @@ pub async fn run_agent() -> Result<()> {
         return Ok(());
     }
     if args[0] == "--version" {
-        println!("Keryx agent 0.3.0");
+        println!("Keryx agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let config = Config::load()?;
@@ -433,8 +394,8 @@ pub async fn run_agent() -> Result<()> {
                 "expected a 64-character preparation key"
             );
             let mut bytes = Zeroizing::new(Vec::new());
-            std::io::stdin().take(262_145).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= 262_144, "input too large");
+            std::io::stdin().take(MAX_INPUT_LEN + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= MAX_INPUT_LEN, "input too large");
             let input: RequestInput = serde_json::from_slice(&bytes)?;
             input.ensure_allowed()?;
             let expected_model = args
@@ -503,12 +464,12 @@ pub async fn run_agent() -> Result<()> {
             let file = File::open(&args[2]).context("open the inference input file")?;
             let (decision, max_tokens) = if command == "prepare-decision" {
                 let mut bytes = Zeroizing::new(Vec::new());
-                file.take(262_145).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= 262_144, "decision file exceeds 256 KiB");
+                file.take(MAX_INPUT_LEN + 1).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() as u64 <= MAX_INPUT_LEN, "decision file exceeds 1 MiB");
                 (Some(serde_json::from_slice(&bytes)?), 0)
             } else {
-                file.take(65_537).read_to_string(&mut prompt)?;
-                ensure!(prompt.len() <= 65_536, "prompt file exceeds 64 KiB");
+                file.take(MAX_INPUT_LEN + 1).read_to_string(&mut prompt)?;
+                ensure!(prompt.len() as u64 <= MAX_INPUT_LEN, "prompt file exceeds 1 MiB");
                 let limit = args
                     .get(4)
                     .map_or(Ok(256), |arg| arg.parse().context("invalid token limit"))?;
@@ -570,31 +531,4 @@ pub async fn run_agent() -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod prompt_size_tests {
-    use super::*;
-
-    #[test]
-    fn dense_text_is_counted_by_its_tokens() {
-        // Most tokens measured for 12,000 bytes of each, over the chat models of the lineup.
-        let repeated = |unit: &str| unit.repeat(12_000 / unit.len());
-        for (text, measured) in [
-            (repeated("8274619305"), 12_000),
-            (repeated("4821.0935,17.2204\n"), 11_900),
-            (repeated("a b "), 6_000),
-            (repeated("a\n\n\tb "), 10_000),
-            (repeated("#$%^&*()[]{}"), 11_500),
-        ] {
-            assert!(token_estimate(&text) * 100 >= measured * 98, "{:?}", &text[..20]);
-        }
-        let digits = "7".repeat(40_000);
-        assert!(digits.len() < chat_prompt_limit(2, 256));
-        assert!(!chat_prompt_fits(&digits, 2, 256, 0));
-        assert!(chat_prompt_fits(&digits[..30_000], 2, 256, 0));
-        // Ordinary text keeps most of the room.
-        let words = "The quick brown fox jumps over the lazy dog near the river bank. ".repeat(920);
-        assert!(words.len() > 59_000 && chat_prompt_fits(&words, 2, 256, 256));
-    }
 }

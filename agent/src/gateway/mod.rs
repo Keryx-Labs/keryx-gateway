@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use keryx_consensus_core::config::params::Lineup;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,10 +39,12 @@ use zeroize::Zeroizing;
 use self::{chat::ChatRequest, decide::DecideRequest, native::NativeBackend};
 use crate::{Config, RequestInput, decision::DecisionResult};
 
-const BODY_LIMIT: usize = 256 * 1024;
+const BODY_LIMIT: usize = 1 << 20;
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8788";
 
 trait Backend: Send + Sync + 'static {
+    /// The models served now.
+    fn lineup(&self) -> impl Future<Output = Result<Lineup, ApiError>> + Send;
     fn models(&self) -> impl Future<Output = Result<Vec<ChatModel>, ApiError>> + Send;
     fn complete(
         &self,
@@ -173,11 +176,12 @@ impl<B: Backend> Gateway<B> {
         access: &Access,
         headers: &HeaderMap,
         input: &RequestInput,
+        lineup: Lineup,
         path: &str,
     ) -> Result<(String, Option<x402::Verified>), ApiError> {
         match (access, &self.x402) {
             (Access::Pay, Some(x402)) => {
-                if !prompt::surely_fits(input) {
+                if !prompt::surely_fits(input, lineup) {
                     return Err(ApiError::invalid(
                         "The conversation is too long to be paid per request. Shorten it or lower max_tokens.",
                     ));
@@ -262,6 +266,13 @@ async fn to_the_end(
     tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
+/// The tier named by `model` when `lineup` serves it with a model that `accepts` keeps.
+fn served_tier(model: &str, lineup: Lineup, accepts: impl Fn(&[u8; 32]) -> bool) -> Option<u8> {
+    let [digit @ b'0'..=b'9'] = model.strip_prefix("keryx-t")?.as_bytes() else { return None };
+    let tier = digit - b'0';
+    accepts(&lineup.tiers().get(usize::from(tier))?.model_id).then_some(tier)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -308,6 +319,7 @@ async fn chat_completion<B: Backend>(
             "Expected a JSON chat request with text messages.",
         )
     })?;
+    let lineup = gateway.backend.lineup().await?;
     let chat::ChatInput {
         model,
         input,
@@ -315,10 +327,10 @@ async fn chat_completion<B: Backend>(
         tools,
     } = {
         let (max_cost, web) = (gateway.max_cost, gateway.web);
-        gateway.read(&access, move || request.into_input(max_cost, web)).await?
+        gateway.read(&access, move || request.into_input(max_cost, web, lineup)).await?
     };
     let (key, verified) = gateway
-        .admit(&access, &headers, &input, "/v1/chat/completions")
+        .admit(&access, &headers, &input, lineup, "/v1/chat/completions")
         .await?;
     to_the_end(
         verified.is_some(),
@@ -443,10 +455,11 @@ async fn decide<B: Backend>(
             "Expected a JSON decision with a type, a state and options.",
         )
     })?;
+    let lineup = gateway.backend.lineup().await?;
     let max_cost = gateway.max_cost;
     let decide::DecideInput { model, input } =
-        gateway.read(&access, move || request.into_input(max_cost)).await?;
-    let (key, verified) = gateway.admit(&access, &headers, &input, "/v1/decide").await?;
+        gateway.read(&access, move || request.into_input(max_cost, lineup)).await?;
+    let (key, verified) = gateway.admit(&access, &headers, &input, lineup, "/v1/decide").await?;
     to_the_end(
         verified.is_some(),
         answer_decision(gateway, key, verified, model, input),
@@ -621,7 +634,7 @@ impl ApiError {
         Self::new(
             StatusCode::NOT_FOUND,
             "model_not_found",
-            "Select keryx-t0 or keryx-t1 for a decision.",
+            "Select an active decision model, such as keryx-t1.",
         )
     }
 

@@ -37,6 +37,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use keryx_addresses::{Address, Prefix};
 use keryx_consensus_core::{
+    mass::SigopCount,
     hashing::sighash_type::SIG_HASH_ALL,
     sign::sign_input,
     tx::{PopulatedTransaction, ScriptPublicKey, Transaction, UtxoEntry},
@@ -335,7 +336,7 @@ impl Deposit {
             tail.add_op(if user_branch { OpTrue } else { OpFalse })?
                 .add_data(&self.script)?;
             input.signature_script = signature.into_iter().chain(tail.drain()).collect();
-            input.sig_op_count = 1;
+            input.compute_commit = SigopCount(1).into();
         }
         tx.finalize();
         Ok(tx)
@@ -364,9 +365,9 @@ impl Deposit {
         let mut tail = ScriptBuilder::new();
         tail.add_op(OpFalse)?.add_data(&self.script)?;
         tx.inputs[0].signature_script = deposit_sig.into_iter().chain(tail.drain()).collect();
-        tx.inputs[0].sig_op_count = 1;
+        tx.inputs[0].compute_commit = SigopCount(1).into();
         tx.inputs[1].signature_script = float_sig;
-        tx.inputs[1].sig_op_count = 1;
+        tx.inputs[1].compute_commit = SigopCount(1).into();
         tx.finalize();
         Ok(tx)
     }
@@ -381,7 +382,7 @@ mod tests {
         tx::{TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput},
     };
     use keryx_inference::escrow_pubkey_of;
-    use keryx_txscript::{TxScriptEngine, caches::Cache};
+    use keryx_txscript::{EngineCtx, EngineFlags, TxScriptEngine, caches::Cache};
 
     const KRX: u64 = 100_000_000;
     const CAP: u64 = 5 * KRX;
@@ -453,7 +454,7 @@ mod tests {
     /// Signs with `key` on one branch, then runs the node's script engine on every input.
     fn accepted(case: &Case, tx: Transaction, key: Option<&[u8; 32]>, user_branch: bool) -> bool {
         let entries: Vec<UtxoEntry> = (0..tx.inputs.len())
-            .map(|_| UtxoEntry::new(DEPOSIT, case.deposit.spk.clone(), 0, false))
+            .map(|_| UtxoEntry::new(DEPOSIT, case.deposit.spk.clone(), 0, false, None))
             .collect();
         let tx = match key {
             Some(key) => case
@@ -477,8 +478,15 @@ mod tests {
         runs(&tx, &entries)
     }
 
-    /// Runs the node's script engine on every input.
+    /// Runs the node's script engine on every input, with the rules before and from H19.
     fn runs(tx: &Transaction, entries: &[UtxoEntry]) -> bool {
+        let [before, after] = [false, true].map(|h19| runs_under(tx, entries, h19));
+        assert_eq!(before, after, "the two rule sets disagree");
+        after
+    }
+
+    fn runs_under(tx: &Transaction, entries: &[UtxoEntry], h19: bool) -> bool {
+        let flags = EngineFlags { covenants_enabled: h19, zk_precompiles_enabled: h19, ..EngineFlags::default() };
         let cache = Cache::new(1_000);
         let reused = SigHashReusedValuesUnsync::new();
         let populated = PopulatedTransaction::new(tx, entries.to_vec());
@@ -488,8 +496,8 @@ mod tests {
                 &tx.inputs[index],
                 index,
                 &entries[index],
-                &reused,
-                &cache,
+                EngineCtx::new(&cache).with_reused(&reused),
+                flags,
             )
             .execute()
             .is_ok()
@@ -564,8 +572,8 @@ mod tests {
         let float_spk = c.deposit.float_spk.clone().unwrap();
         let tx = tx(2, outputs);
         let entries = vec![
-            UtxoEntry::new(deposit_in, c.deposit.spk.clone(), 0, false),
-            UtxoEntry::new(float_in, float_spk, 0, false),
+            UtxoEntry::new(deposit_in, c.deposit.spk.clone(), 0, false, None),
+            UtxoEntry::new(float_in, float_spk, 0, false, None),
         ];
         match c.deposit.sign_completed(tx, entries.clone(), &c.service, float_key) {
             Ok(tx) => runs(&tx, &entries),
@@ -625,8 +633,8 @@ mod tests {
             tx.finalize();
             runs(&tx, &entries)
         };
-        let deposit_entry = |amount| UtxoEntry::new(amount, c.deposit.spk.clone(), 0, false);
-        let float_entry = |amount| UtxoEntry::new(amount, float_spk.clone(), 0, false);
+        let deposit_entry = |amount| UtxoEntry::new(amount, c.deposit.spk.clone(), 0, false, None);
+        let float_entry = |amount| UtxoEntry::new(amount, float_spk.clone(), 0, false, None);
         // The good shape, for reference.
         assert!(sign_and_run(
             tx(2, vec![(float_in, &float_spk), (REWARD, &vault)]),
@@ -670,7 +678,7 @@ mod tests {
         let cost = REWARD + FEE;
         let float_in = KRX / 2;
         let change_path = |c: &Case, fee: u64| {
-            let entries = vec![UtxoEntry::new(DEPOSIT, c.deposit.spk.clone(), 0, false)];
+            let entries = vec![UtxoEntry::new(DEPOSIT, c.deposit.spk.clone(), 0, false, None)];
             let tx = c
                 .deposit
                 .sign(tx(1, vec![(DEPOSIT - cost - (fee - FEE), &c.deposit.spk), (REWARD, &vault)]), entries.clone(), &c.service, false)
@@ -709,7 +717,7 @@ mod tests {
         assert!(completed(&c, big_cap, float_in, vec![(float_in, &float_spk), (big_cap - FEE, &vault)], &c.float));
         assert!(!completed(&c, big_cap + 1, float_in, vec![(float_in, &float_spk), (big_cap + 1 - FEE, &vault)], &c.float));
         let run_change = |change: u64, to_vault: u64| {
-            let entries = vec![UtxoEntry::new(40 * KRX, c.deposit.spk.clone(), 0, false)];
+            let entries = vec![UtxoEntry::new(40 * KRX, c.deposit.spk.clone(), 0, false, None)];
             let tx = c
                 .deposit
                 .sign(tx(1, vec![(change, &c.deposit.spk), (to_vault, &vault)]), entries.clone(), &c.service, false)

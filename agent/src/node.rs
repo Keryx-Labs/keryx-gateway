@@ -1,24 +1,25 @@
-use crate::{Config, LocalRequest, RequestInput, store::Wallet};
+use crate::{Config, LocalRequest, PromptPart, RequestInput, budget, store::Wallet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use keryx_consensus_core::{
     collateral::{
         AI_REQUEST_MAX_TOKENS_CAP, private_cohort_rank, private_cohort_seed, private_target_cohort,
     },
     config::params::{
-        INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, Lineup, Params,
-        is_decision_model, safe_prompt_len,
+        INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18,
+        Lineup, Params, inference_price_h19, is_decision_model, max_split_prompt_len_h19,
     },
     constants::{SOMPI_PER_KASPA, TX_VERSION},
     sign::{Signed, sign_with_multiple_v2},
-    subnets::SUBNETWORK_ID_AI_REQUEST,
+    subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART},
     tx::{
         MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint,
         TransactionOutput, UtxoEntry,
     },
 };
 use keryx_inference::{
-    INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
-    max_private_prompt_len, seal_request,
+    AiRequestPart, INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
+    max_private_prompt_len, max_private_prompt_len_h19, seal_request, seal_request_h19,
+    seal_request_in_parts,
 };
 use keryx_rpc_core::{
     GetBlocksResponse, GetServiceProvidersResponse, RpcHash, RpcResult, RpcServiceProvider,
@@ -48,6 +49,14 @@ const MAX_INPUTS: usize = 32;
 /// Smallest change a request leaves: smaller outputs pass the network's storage mass limit.
 const MIN_CHANGE: u64 = SOMPI_PER_KASPA / 5;
 const EXPLORER_UTXO_LIMIT: usize = 400;
+/// Bytes sealing adds to a prompt.
+const SEAL_TAG_LEN: usize = 16;
+/// Upper bound of the size of one signed input.
+const INPUT_BYTES: usize = 130;
+/// Answer tokens of the request whose price the catalog lists from H19.
+const LISTED_ANSWER_TOKENS: u32 = 256;
+/// A request that misses a part is cancelled within a minute.
+const PART_ATTEMPTS: u32 = 4;
 
 enum Link {
     Rpc(KaspaRpcClient),
@@ -87,6 +96,12 @@ struct ExplorerProviders {
     window_daa: u64,
     cohort: Vec<ExplorerProvider>,
     window: Vec<ExplorerProvider>,
+}
+
+#[derive(Deserialize)]
+struct ExplorerRate {
+    active: bool,
+    rate: u64,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +251,29 @@ impl Node {
         })
     }
 
+    /// Rate requests are priced at from H19.
+    async fn krx_rate(&self) -> Result<u64> {
+        let (active, rate) = match &self.link {
+            Link::Rpc(rpc) => {
+                let reply = call(rpc.get_krx_rate(None)).await?;
+                (reply.active, reply.rate)
+            }
+            Link::Explorer { .. } => {
+                let reply: ExplorerRate = self.get("/api/v1/krx-rate").await?;
+                (reply.active, reply.rate)
+            }
+        };
+        ensure!(active && rate > 0, "the network has no KRX rate yet");
+        Ok(rate)
+    }
+
+    /// Lineup served now.
+    pub(crate) async fn lineup(&self) -> Result<Lineup> {
+        let daa = self.status(false).await?;
+        let params = Params::from(self.network);
+        Ok(Lineup::at(params.h18_activation, params.h19_activation, daa))
+    }
+
     async fn utxos(&self) -> Result<Vec<RpcUtxosByAddressesEntry>> {
         self.utxos_at(self.wallet.funding_address()).await
     }
@@ -267,6 +305,7 @@ impl Node {
                         ),
                         utxo.block_daa_score,
                         utxo.is_coinbase,
+                        None,
                     ),
                 })
             })
@@ -305,25 +344,30 @@ impl Node {
             "the trusted node must be synchronized past H15"
         );
         let providers = self.providers(None).await?;
-        let (lineup, model, reward) =
+        let (lineup, model, flat_reward) =
             request_model(&params, providers.virtual_daa_score, input.tier)?;
         ensure!(
             expected_model.is_none_or(|expected| expected == model),
             "the selected model is no longer active at this tier"
         );
-        let prompt = request_prompt(input, lineup, &model)?;
-        let fee = MIN_AI_REQUEST_PRIORITY_FEE;
-        ensure!(
-            reward + fee <= input.max_cost,
-            "the request would cost {} sompi, above the specified budget",
-            reward + fee
-        );
+        let (prompt, prompt_tokens) = request_prompt(input, lineup, &model)?;
+        let (reward, fee) = match flat_reward {
+            Some(reward) => (reward, MIN_AI_REQUEST_PRIORITY_FEE),
+            None => {
+                let rate = self.krx_rate().await?;
+                inference_price_h19(&model, prompt.len(), prompt_tokens, input.max_tokens, rate)
+                    .context("model price is unavailable")?
+            }
+        };
+        if reward + fee > input.max_cost {
+            return Err(anyhow::Error::new(OverBudget { cost: reward + fee }));
+        }
         let current = escrow_keys(&providers, input.tier, &model);
         ensure!(
             !current.is_empty(),
             "no eligible miner currently serves this model"
         );
-        let required = reward + fee + MIN_CHANGE;
+        let required = (reward + fee).saturating_add(MIN_CHANGE);
         let selected = if wait_for_change {
             self.select_inputs_when_mature(daa, reserved, required).await
         } else {
@@ -341,7 +385,7 @@ impl Node {
         };
         let recent = self.providers(Some(SEAL_WINDOW_DAA)).await?;
         ensure!(
-            Lineup::at(params.h18_activation, recent.virtual_daa_score) == lineup,
+            Lineup::at(params.h18_activation, params.h19_activation, recent.virtual_daa_score) == lineup,
             "the model lineup changed during preparation"
         );
         let seed = private_cohort_seed(&TransactionOutpoint::from(selected[0].outpoint.clone()));
@@ -366,13 +410,24 @@ impl Node {
         extra.sort_by_cached_key(|key| (private_cohort_rank(&seed, key), *key));
         extra.truncate(MAX_PRIVATE_RECIPIENTS.saturating_sub(recipients.len()));
         recipients.extend(extra);
-        let prompt = if is_decision_model(&model) {
-            prompt
+        let (payload, parts, secret) = if lineup == Lineup::H19 {
+            let size = prompt.len() + INPUT_BYTES * selected.len();
+            let seal = if size > max_private_prompt_len_h19(recipients.len()) {
+                seal_request_in_parts
+            } else {
+                seal_request_h19
+            };
+            seal(model, input.max_tokens, reward, fee, &prompt, prompt_tokens, &recipients)?
         } else {
-            fit_payload(prompt, recipients.len())?
+            let prompt = if is_decision_model(&model, lineup) {
+                prompt
+            } else {
+                fit_payload(prompt, recipients.len())?
+            };
+            let (payload, secret) =
+                seal_request(model, input.max_tokens, reward, fee, &prompt, &recipients)?;
+            (payload, Vec::new(), secret)
         };
-        let (payload, secret) =
-            seal_request(model, input.max_tokens, reward, fee, &prompt, &recipients)?;
         let tx = sign_request(&self.wallet, selected, reward, fee, payload.serialize())?;
         Ok(LocalRequest {
             network: self.network.to_string(),
@@ -380,24 +435,41 @@ impl Node {
             transaction: (&tx).into(),
             secret: Zeroizing::new(secret.to_hex()),
             cost_sompi: reward + fee,
+            parts: parts.into_iter().map(PromptPart).collect(),
             prepare_key: None,
             prepare_fingerprint: None,
             web_sources: None,
         })
     }
 
-    /// Virtual DAA score and, per tier of the active lineup, the model, reward floor and eligible miners.
+    /// Virtual DAA score and, per tier of the active lineup, the model, cost and eligible miners.
+    /// From H19 the cost is that of the smallest priced prompt and a short answer.
     pub(crate) async fn catalog(&self) -> Result<(u64, Vec<(u8, [u8; 32], u64, u32)>)> {
         self.status(false).await?;
         let providers = self.providers(None).await?;
         let params = Params::from(self.network);
         let daa = providers.virtual_daa_score;
-        let count = Lineup::at(params.h18_activation, daa).tiers().len();
+        let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
+        let rate = match lineup {
+            Lineup::H19 => self.krx_rate().await?,
+            _ => 0,
+        };
+        let count = lineup.tiers().len();
         let mut tiers = Vec::with_capacity(count);
         for tier in 0..count as u8 {
-            let (_, model, reward) = request_model(&params, daa, tier)?;
+            let (_, model, flat_reward) = request_model(&params, daa, tier)?;
+            let cost = match flat_reward {
+                Some(reward) => reward + MIN_AI_REQUEST_PRIORITY_FEE,
+                None => {
+                    let answer = if is_decision_model(&model, lineup) { 0 } else { LISTED_ANSWER_TOKENS };
+                    let tokens = INFERENCE_PRICE_MIN_TOKENS_H19 as u32;
+                    let (reward, fee) = inference_price_h19(&model, 0, tokens, answer, rate)
+                        .context("model price is unavailable")?;
+                    reward + fee
+                }
+            };
             let miners = escrow_keys(&providers, tier, &model).len() as u32;
-            tiers.push((tier, model, reward, miners));
+            tiers.push((tier, model, cost, miners));
         }
         Ok((daa, tiers))
     }
@@ -452,6 +524,36 @@ impl Node {
             Ok(bytes) => Broadcast::from_refusal(&String::from_utf8_lossy(&bytes)),
             Err(_) => Broadcast::Unknown,
         }
+    }
+
+    /// Sends the parts of the prompt of a broadcast request. The network refuses those it already
+    /// has: each part is tried whatever became of the others.
+    pub(crate) async fn submit_parts(&self, request: &LocalRequest) -> Result<()> {
+        let mut missing: Vec<_> = request
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(index, PromptPart(data))| part_transaction(request.transaction_id, index, data))
+            .collect();
+        for attempt in 0..PART_ATTEMPTS {
+            if attempt > 0 && !missing.is_empty() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let mut refused = Vec::new();
+            for part in missing {
+                if self.submit(&part).await != Broadcast::Sent {
+                    refused.push(part);
+                }
+            }
+            missing = refused;
+        }
+        ensure!(
+            missing.is_empty(),
+            "{} of the {} parts of the prompt were not taken by the network",
+            missing.len(),
+            request.parts.len()
+        );
+        Ok(())
     }
 
     /// Blocks with their transactions from `low` onward, in DAG order.
@@ -620,17 +722,29 @@ impl Broadcast {
     }
 }
 
+fn part_transaction(request: RpcHash, index: usize, data: &[u8]) -> RpcTransaction {
+    let part = AiRequestPart {
+        request_txid: request.as_bytes(),
+        index: index as u8,
+        data: data.to_vec(),
+    };
+    let payload = part.serialize();
+    (&Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_AI_REQUEST_PART, 0, payload)).into()
+}
+
 /// Whether a provider's announced key is a point a request can be sealed to.
 fn usable_key(key: &[u8; 32]) -> bool {
     secp256k1::XOnlyPublicKey::from_slice(key).is_ok()
 }
 
+/// The lineup at `daa`, the model of `tier` and its flat reward: `None` from H19, where the price
+/// follows the request.
 pub(crate) fn request_model(
     params: &Params,
     daa: u64,
     tier: u8,
-) -> Result<(Lineup, [u8; 32], u64)> {
-    let lineup = Lineup::at(params.h18_activation, daa);
+) -> Result<(Lineup, [u8; 32], Option<u64>)> {
+    let lineup = Lineup::at(params.h18_activation, params.h19_activation, daa);
     let tiers = lineup.tiers();
     let model = tiers
         .get(usize::from(tier))
@@ -639,63 +753,70 @@ pub(crate) fn request_model(
     let rewards = match lineup {
         Lineup::H14 => INFERENCE_REWARD_MINIMUMS_FLAT,
         Lineup::H18 => INFERENCE_REWARD_MINIMUMS_H18,
+        Lineup::H19 => return Ok((lineup, model, None)),
     };
     let reward = rewards
         .iter()
         .find(|(id, _)| *id == model)
         .context("model reward is unavailable")?
         .1;
-    Ok((lineup, model, reward))
+    Ok((lineup, model, Some(reward)))
 }
 
+/// The body to seal and, from H19, the prompt tokens it announces.
 fn request_prompt(
     input: &RequestInput,
     lineup: Lineup,
     model: &[u8; 32],
-) -> Result<Zeroizing<Vec<u8>>> {
-    let max_prompt =
-        safe_prompt_len(input.tier, input.max_tokens, lineup).unwrap_or_default() as usize;
-    if is_decision_model(model) {
+) -> Result<(Zeroizing<Vec<u8>>, u32)> {
+    let (body, tokens) = if is_decision_model(model, lineup) {
         ensure!(
             input.max_tokens == 0 && input.prompt.is_empty(),
             "decision models require a typed decision with no chat prompt or token budget"
         );
-        return input
+        let decision = input
             .decision
             .as_ref()
-            .context("provide a typed decision for this model")?
-            .encode(max_prompt);
+            .context("provide a typed decision for this model")?;
+        (decision.encode(input.tier, lineup)?, budget::decision_tokens(decision, input.tier))
+    } else {
+        ensure!(
+            input.decision.is_none(),
+            "chat models require a text prompt"
+        );
+        ensure!(
+            (1..=AI_REQUEST_MAX_TOKENS_CAP).contains(&input.max_tokens),
+            "max_tokens must be between 1 and {AI_REQUEST_MAX_TOKENS_CAP}"
+        );
+        ensure!(
+            !input.prompt.trim().is_empty()
+                && budget::chat_prompt_fits(&input.prompt, input.tier, input.max_tokens, 0, lineup),
+            "the prompt must be non-empty and fit the model's context"
+        );
+        (
+            Zeroizing::new(input.prompt.as_bytes().to_vec()),
+            budget::token_estimate(&input.prompt, lineup),
+        )
+    };
+    if lineup != Lineup::H19 {
+        return Ok((body, 0));
     }
+    let packed = budget::deflate(&body)?;
+    let body = if packed.len() < body.len() { packed } else { body };
     ensure!(
-        input.decision.is_none(),
-        "chat models require a text prompt"
+        max_split_prompt_len_h19(model).is_some_and(|room| body.len() + SEAL_TAG_LEN <= room),
+        "the prompt does not fit the request, even compressed"
     );
-    ensure!(
-        (1..=AI_REQUEST_MAX_TOKENS_CAP).contains(&input.max_tokens),
-        "max_tokens must be between 1 and {AI_REQUEST_MAX_TOKENS_CAP}"
-    );
-    ensure!(
-        !input.prompt.trim().is_empty()
-            && crate::chat_prompt_fits(&input.prompt, input.tier, input.max_tokens, 0),
-        "the prompt must be non-empty and fit the model's context"
-    );
-    Ok(Zeroizing::new(input.prompt.as_bytes().to_vec()))
+    Ok((body, budget::announced_tokens(tokens, input.tier, input.max_tokens)))
 }
-
-const COMPRESSED_PROMPT_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
 
 /// The prompt as sealed for `recipients`: raw DEFLATE behind the magic when it does not fit as is.
 fn fit_payload(prompt: Zeroizing<Vec<u8>>, recipients: usize) -> Result<Zeroizing<Vec<u8>>> {
-    use std::io::Write;
     let room = max_private_prompt_len(recipients);
     if prompt.len() <= room {
         return Ok(prompt);
     }
-    let mut packed = Vec::with_capacity(prompt.len());
-    packed.extend_from_slice(&COMPRESSED_PROMPT_MAGIC);
-    let mut encoder = flate2::write::DeflateEncoder::new(packed, flate2::Compression::best());
-    encoder.write_all(&prompt)?;
-    let packed = Zeroizing::new(encoder.finish()?);
+    let packed = budget::deflate(&prompt)?;
     ensure!(
         packed.len() <= room,
         "the prompt does not fit the request, even compressed"
@@ -804,6 +925,20 @@ fn escrow_keys(
 
 /// Longest wait for fresh change to become spendable before a request is refused.
 const CHANGE_WAIT: Duration = Duration::from_secs(60);
+
+/// The request costs more than its budget.
+#[derive(Debug)]
+pub(crate) struct OverBudget {
+    pub(crate) cost: u64,
+}
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the request would cost {} sompi, above the specified budget", self.cost)
+    }
+}
+
+impl std::error::Error for OverBudget {}
 
 /// The wallet holds enough, but part of it is change that needs a few more blocks.
 #[derive(Debug)]
@@ -922,6 +1057,7 @@ mod tests {
             pay_to_address_script(&address),
             1,
             false,
+            None,
         );
         let entry = RpcUtxosByAddressesEntry {
             address: Some(address.clone()),
@@ -948,6 +1084,7 @@ mod tests {
             transaction: (&tx).into(),
             secret: Zeroizing::new(secret.to_hex()),
             cost_sompi: reward + fee,
+            parts: Vec::new(),
             prepare_key: None,
             prepare_fingerprint: None,
             web_sources: None,
@@ -1016,19 +1153,37 @@ mod tests {
     fn selects_the_h18_lineup_at_each_network_gate() {
         for (network, gate) in [
             (NetworkId::new(NetworkType::Mainnet), 171_205_000),
-            (NetworkId::with_suffix(NetworkType::Testnet, 10), 3_000),
+            (NetworkId::with_suffix(NetworkType::Testnet, 10), 1),
         ] {
             let params = Params::from(network);
             let (lineup, model, _) = request_model(&params, gate - 1, 0).unwrap();
             assert_eq!(lineup, Lineup::H14);
-            assert!(!is_decision_model(&model));
+            assert!(!is_decision_model(&model, lineup));
             assert!(request_model(&params, gate - 1, 7).is_err());
 
             let (lineup, model, reward) = request_model(&params, gate, 7).unwrap();
             assert_eq!(lineup, Lineup::H18);
             assert_eq!(model, Lineup::H18.tiers()[7].model_id);
-            assert_eq!(reward, 400_000_000);
+            assert_eq!(reward, Some(400_000_000));
             assert!(request_model(&params, gate, 8).is_err());
+        }
+    }
+
+    #[test]
+    fn selects_the_h19_lineup_at_each_network_gate() {
+        for (network, gate) in [
+            (NetworkId::new(NetworkType::Mainnet), 189_350_000),
+            (NetworkId::with_suffix(NetworkType::Testnet, 10), 3_000),
+        ] {
+            let params = Params::from(network);
+            assert_eq!(request_model(&params, gate - 1, 3).unwrap().0, Lineup::H18);
+            assert!(request_model(&params, gate - 1, 8).is_err());
+            for (tier, expected) in Lineup::H19.tiers().iter().enumerate() {
+                let (lineup, model, flat_reward) = request_model(&params, gate, tier as u8).unwrap();
+                assert_eq!((lineup, model, flat_reward), (Lineup::H19, expected.model_id, None));
+                assert!(inference_price_h19(&model, 0, 1_000, 256, 3_800_000).is_some());
+            }
+            assert!(request_model(&params, gate, 9).is_err());
         }
     }
 
@@ -1041,7 +1196,7 @@ mod tests {
         }))
         .unwrap();
         let model = Lineup::H18.tiers()[0].model_id;
-        let prompt = request_prompt(&input, Lineup::H18, &model).unwrap();
+        let (prompt, _) = request_prompt(&input, Lineup::H18, &model).unwrap();
         let decision = DecisionRequest::decode(&prompt).unwrap();
         assert_eq!(decision.kind, QuestionType::Choice);
         assert_eq!(decision.options[1].key, "second");
@@ -1070,7 +1225,6 @@ mod tests {
 
     #[test]
     fn compresses_prompts_past_the_payload_room() {
-        use std::io::Read;
         let room = max_private_prompt_len(MAX_PRIVATE_RECIPIENTS);
         let short = Zeroizing::new(b"short".to_vec());
         assert_eq!(
@@ -1083,12 +1237,7 @@ mod tests {
         assert!(long.len() > room);
         let packed = fit_payload(Zeroizing::new(long.clone()), MAX_PRIVATE_RECIPIENTS).unwrap();
         assert!(packed.len() <= room);
-        let body = packed.strip_prefix(&COMPRESSED_PROMPT_MAGIC[..]).unwrap();
-        let mut inflated = Vec::new();
-        flate2::read::DeflateDecoder::new(body)
-            .read_to_end(&mut inflated)
-            .unwrap();
-        assert_eq!(inflated, long);
+        assert_eq!(budget::inflate(packed.to_vec()), long);
         let mut noise = vec![0; room + 1];
         rand::RngCore::fill_bytes(
             &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7),

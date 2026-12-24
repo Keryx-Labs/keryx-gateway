@@ -1,4 +1,6 @@
+use crate::budget;
 use anyhow::Result;
+use keryx_consensus_core::config::params::Lineup;
 use keryx_verifiable_inference::decision::{
     DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType,
 };
@@ -44,7 +46,7 @@ impl DecisionInput {
     }
 
     /// Checks the decision against the wire rules and the prompt budget of its model.
-    pub(crate) fn check(&self, max_prompt: usize) -> Result<QuestionType, &'static str> {
+    pub(crate) fn check(&self, tier: u8, lineup: Lineup) -> Result<QuestionType, &'static str> {
         if self.options.is_empty() || self.options.len() > MAX_OPTIONS {
             return Err("Provide 1 to 255 decision options.");
         }
@@ -88,14 +90,19 @@ impl DecisionInput {
                 8 + option.key.len() + option.description.len()
             })
             .sum();
-        if 15 + self.state.len() + self.instructions.len() + option_bytes > max_prompt {
+        // From H19 the context is counted in tokens; before, a token is taken as one byte.
+        let size = match lineup {
+            Lineup::H19 => budget::decision_tokens(self, tier),
+            _ => 15 + self.state.len() + self.instructions.len() + option_bytes,
+        };
+        if size > budget::prompt_tokens(tier, 0, lineup) {
             return Err("The decision exceeds the model context.");
         }
         Ok(kind)
     }
 
-    pub(crate) fn encode(&self, max_prompt: usize) -> Result<Zeroizing<Vec<u8>>> {
-        let kind = self.check(max_prompt).map_err(anyhow::Error::msg)?;
+    pub(crate) fn encode(&self, tier: u8, lineup: Lineup) -> Result<Zeroizing<Vec<u8>>> {
+        let kind = self.check(tier, lineup).map_err(anyhow::Error::msg)?;
         let request = DecisionRequest {
             kind,
             state: self.state.to_string(),

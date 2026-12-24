@@ -74,7 +74,7 @@ struct Settings {
     /// Base URL of the facilitator; PayAI by default.
     #[serde(default = "default_facilitator")]
     facilitator: String,
-    /// USD price of one request, per model id (`keryx-t0` … `keryx-t7`), as a decimal string.
+    /// USD price of one request, per model id (`keryx-t0` … `keryx-t8`), as a decimal string.
     prices_usd: BTreeMap<String, String>,
     /// Where USDC is received, per network.
     pay_to: PerNetwork,

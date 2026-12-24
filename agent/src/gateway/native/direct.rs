@@ -1,15 +1,16 @@
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use keryx_consensus_core::{
-    config::params::Lineup,
+    config::params::{Lineup, inference_price_h19},
     constants::TX_VERSION,
     header::Header,
     sign::verify,
-    subnets::SUBNETWORK_ID_AI_RESPONSE,
+    subnets::{SUBNETWORK_ID_AI_REQUEST_PART, SUBNETWORK_ID_AI_RESPONSE},
     tx::{PopulatedTransaction, Transaction},
 };
 use keryx_inference::{
-    AiRequestPayload, AiResponder, escrow_pubkey_of, open_request, seal_response,
+    AiRequestPart, AiRequestPayload, AiResponder, PrivateRequestEnvelope, escrow_pubkey_of,
+    open_request, open_request_parts, seal_response,
 };
 use keryx_rpc_core::{
     GetBlocksResponse, RpcBlock, RpcHeader, RpcTransaction, RpcTransactionOutpoint,
@@ -19,7 +20,10 @@ use keryx_txscript::pay_to_address_script;
 use keryx_verifiable_inference::decision::{DecisionAnswer, DecisionRequest};
 use keryx_wrpc_client::prelude::{NetworkId, NetworkType, WrpcEncoding};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use zeroize::Zeroizing;
@@ -27,7 +31,9 @@ use zeroize::Zeroizing;
 use crate::decision::{DecisionInput, DecisionKind, OptionInput};
 
 const NETWORK: &str = "testnet-10";
-const H18_DAA: u64 = 3_200;
+const H18_DAA: u64 = 2_000;
+const H19_DAA: u64 = 3_200;
+const RATE: u64 = 3_800_000;
 const MINER_KEY: [u8; 32] = [9; 32];
 const PROMPT: &str = "A synthetic direct-mode prompt.";
 const ANSWER: &str = "A synthetic direct-mode answer.";
@@ -38,6 +44,26 @@ struct Chain {
     submitted: Mutex<Vec<String>>,
     /// Faults the explorer mock injects.
     faults: Faults,
+    daa: AtomicU64,
+    /// H19 requests whose prompt is still missing, and the parts received.
+    split: Mutex<Vec<(RpcHash, Transaction, BTreeMap<u8, Vec<u8>>)>>,
+}
+
+impl Chain {
+    fn lineup(&self) -> Lineup {
+        if self.daa.load(Ordering::SeqCst) >= 3_000 { Lineup::H19 } else { Lineup::H18 }
+    }
+
+    fn new(utxos: Vec<RpcUtxosByAddressesEntry>, faults: Faults) -> Self {
+        Self {
+            utxos,
+            blocks: Mutex::default(),
+            submitted: Mutex::default(),
+            faults,
+            daa: AtomicU64::new(H18_DAA),
+            split: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -50,6 +76,10 @@ struct Faults {
     unusable_key: bool,
     /// A decision is first answered with one score too many.
     misshapen_decision: bool,
+    /// As many miners as a request can be sealed to: their keys leave less room for the prompt.
+    full_cohort: bool,
+    /// Prompt parts still to refuse.
+    lost_parts: Mutex<u32>,
 }
 
 fn block(hash: RpcHash, transactions: Vec<RpcTransaction>) -> RpcBlock {
@@ -74,6 +104,9 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
         .map(|entry| entry.utxo_entry.clone().into())
         .collect();
     let tx: Transaction = transaction.try_into().unwrap();
+    if tx.subnetwork_id == SUBNETWORK_ID_AI_REQUEST_PART {
+        return receive_part(chain, &tx);
+    }
     verify(&PopulatedTransaction {
         tx: &tx,
         entries: utxos,
@@ -92,11 +125,35 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
         return id.to_string();
     }
     let payload = AiRequestPayload::deserialize(&tx.payload).unwrap();
-    let opened = open_request(&payload, &MINER_KEY).unwrap();
+    let envelope = PrivateRequestEnvelope::parse(&payload.prompt).unwrap();
+    if chain.lineup() == Lineup::H19 {
+        let sealed = envelope.split.as_ref().map_or(envelope.ciphertext.len(), |split| split.sealed_len as usize);
+        let (reward, fee) = inference_price_h19(
+            &payload.model_id, sealed - 16, envelope.prompt_tokens.unwrap(), payload.max_tokens, RATE,
+        )
+        .unwrap();
+        assert_eq!((payload.inference_reward, payload.priority_fee), (reward, fee));
+    }
+    let opened = if envelope.split.is_some() {
+        let split = chain.split.lock().unwrap();
+        let parts = split.iter().find(|(request, ..)| *request == id).map(|(_, _, parts)| parts);
+        let sealed: Vec<u8> = parts.into_iter().flat_map(|parts| parts.values().flatten().copied()).collect();
+        match open_request_parts(&payload, &sealed, &MINER_KEY) {
+            Ok(opened) => opened,
+            Err(_) => {
+                drop(split);
+                chain.split.lock().unwrap().push((id, tx, BTreeMap::new()));
+                return id.to_string();
+            }
+        }
+    } else {
+        open_request(&payload, &MINER_KEY).unwrap()
+    };
+    let prompt = crate::budget::inflate(opened.prompt.clone());
     let mut bodies = Vec::new();
-    if is_decision_model(&payload.model_id) {
+    if is_decision_model(&payload.model_id, Lineup::H19) {
         assert_eq!(payload.max_tokens, 0);
-        let request = DecisionRequest::decode(&opened.prompt).unwrap();
+        let request = DecisionRequest::decode(&prompt).unwrap();
         let n = request.options.len();
         let scored = |n: usize| {
             DecisionAnswer {
@@ -110,11 +167,15 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
         }
         bodies.push(scored(n));
     } else {
-        assert_eq!(opened.prompt, PROMPT.as_bytes());
+        assert!(String::from_utf8_lossy(&prompt).ends_with(PROMPT));
         bodies.push(ANSWER.as_bytes().to_vec());
     }
     for body in bodies {
         let body = keryx_verifiable_inference::answer::encode(&body, &[11, 12, 13]);
+        let body = match chain.lineup() {
+            Lineup::H19 => crate::budget::deflate(&body).unwrap().to_vec(),
+            _ => body,
+        };
         let sealed = seal_response(&opened.response_key, &id.as_bytes(), &body);
         let responder = AiResponder {
             escrow_pubkey: escrow_pubkey_of(&MINER_KEY).unwrap(),
@@ -145,16 +206,36 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
     id.to_string()
 }
 
+/// Keeps a part and answers its request once the prompt is whole.
+fn receive_part(chain: &Chain, tx: &Transaction) -> String {
+    assert!(tx.inputs.is_empty() && tx.outputs.is_empty() && tx.version == 0);
+    let part = AiRequestPart::deserialize(&tx.payload).unwrap();
+    let request = RpcHash::from_bytes(part.request_txid);
+    let mut split = chain.split.lock().unwrap();
+    let (_, waiting, parts) = split.iter_mut().find(|(id, ..)| *id == request).unwrap();
+    parts.insert(part.index, part.data);
+    let payload = AiRequestPayload::deserialize(&waiting.payload).unwrap();
+    let expected = PrivateRequestEnvelope::parse(&payload.prompt).unwrap().split.unwrap().parts.len();
+    let whole = (parts.len() == expected).then(|| RpcTransaction::from(&*waiting));
+    drop(split);
+    if let Some(request) = whole {
+        answer(chain, request);
+    }
+    tx.id().to_string()
+}
+
 async fn mock_node(listener: TcpListener, chain: Arc<Chain>) {
+    let lineup = chain.lineup();
+    let daa = chain.daa.load(Ordering::SeqCst);
     let entries: Vec<_> = [1, 2]
         .map(|tier| {
             json!({
-                "tier": tier, "modelId": hex::encode(Lineup::H18.tiers()[tier].model_id),
+                "tier": tier, "modelId": hex::encode(lineup.tiers()[tier].model_id),
                 "identity": "4".repeat(64), "escrowPubkey": hex::encode(escrow_pubkey_of(&MINER_KEY).unwrap()),
             })
         })
         .into();
-    let providers = json!({ "virtualDaaScore": H18_DAA, "providers": entries });
+    let providers = json!({ "virtualDaaScore": daa, "providers": entries });
     while let Ok((socket, _)) = listener.accept().await {
         let chain = chain.clone();
         let providers = providers.clone();
@@ -170,10 +251,14 @@ async fn mock_node(listener: TcpListener, chain: Arc<Chain>) {
                     "getServerInfo" => json!({
                         "serverVersion": "1.6.9", "rpcApiVersion": 1, "rpcApiRevision": 0,
                         "networkId": NETWORK, "isSynced": true, "hasUtxoIndex": true,
-                        "virtualDaaScore": H18_DAA,
+                        "virtualDaaScore": daa,
                     }),
                     "getServiceProviders" => providers.clone(),
                     "getUtxosByAddresses" => json!({ "entries": chain.utxos }),
+                    "getKrxRate" => json!({
+                        "blockHash": "0".repeat(64), "daaScore": daa, "active": true,
+                        "rate": RATE, "acceptedRate": RATE,
+                    }),
                     "getSink" => json!({ "sink": chain.blocks.lock().unwrap()[0].0 }),
                     "submitTransaction" => {
                         let tx = serde_json::from_value(params["transaction"].clone()).unwrap();
@@ -232,6 +317,11 @@ fn decision(max_cost: u64) -> RequestInput {
 
 #[tokio::test]
 async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart() {
+    direct_mode_at(H18_DAA).await;
+    direct_mode_at(H19_DAA).await;
+}
+
+async fn direct_mode_at(daa: u64) {
     let directory = tempfile::tempdir().unwrap();
     let network = NetworkId::with_suffix(NetworkType::Testnet, 10);
     let wallet = {
@@ -250,16 +340,15 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
                 pay_to_address_script(&wallet.address),
                 1,
                 false,
+                None,
             ),
         })
         .collect();
     let sink = RpcHash::from_bytes([0xee; 32]);
-    let chain = Arc::new(Chain {
-        utxos,
-        blocks: Mutex::new(vec![(sink, block(sink, vec![]))]),
-        submitted: Mutex::default(),
-        faults: Faults::default(),
-    });
+    let chain = Chain::new(utxos, Faults::default());
+    chain.daa.store(daa, Ordering::SeqCst);
+    chain.blocks.lock().unwrap().push((sink, block(sink, vec![])));
+    let chain = Arc::new(chain);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("ws://{}", listener.local_addr().unwrap());
     let node = tokio::spawn(mock_node(listener, chain.clone()));
@@ -285,13 +374,14 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
         &kinds[..3],
         &[(0, "decision"), (1, "decision"), (2, "chat")]
     );
+    // From H19 the listed cost is that of a longer answer than this one's.
     let cost = models[2].cost_sompi;
     let paid = first
         .complete(chat(cost, PROMPT), "chat-key")
         .await
         .unwrap();
     assert_eq!(paid.text, ANSWER);
-    assert_eq!(paid.receipt.cost_sompi, cost);
+    assert_eq!(paid.receipt.cost_sompi < cost, daa == H19_DAA);
     assert_eq!(paid.receipt.accepting_block, "02".repeat(32));
 
     let decided = first
@@ -358,6 +448,7 @@ fn broadcast_transaction(body: &Value) -> RpcTransaction {
                 signature_script: hex::decode(text(&input["signature_script"])).unwrap(),
                 sequence: text(&input["sequence"]).parse().unwrap(),
                 sig_op_count: number(&input["sig_op_count"]) as u8,
+                compute_budget: Default::default(),
                 verbose_data: None,
             })
             .collect(),
@@ -372,13 +463,14 @@ fn broadcast_transaction(body: &Value) -> RpcTransaction {
                     hex::decode(text(&output["script_public_key"])).unwrap().into(),
                 ),
                 verbose_data: None,
+                covenant: None,
             })
             .collect(),
         lock_time: number(&body["lock_time"]),
         subnetwork_id: text(&body["subnetwork_id"]).parse().unwrap(),
         gas: number(&body["gas"]),
         payload: hex::decode(text(&body["payload"])).unwrap(),
-        mass: 0,
+        storage_mass: 0,
         verbose_data: None,
     }
 }
@@ -389,39 +481,46 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
         extract::{Path, State},
         routing::{get, post},
     };
-    let mut providers: Vec<_> = [1, 2]
-        .map(|tier| {
-            json!({
-                "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
-                "identity": "4".repeat(64), "escrow_pubkey": hex::encode(escrow_pubkey_of(&MINER_KEY).unwrap()),
-            })
-        })
-        .into();
-    if chain.faults.unusable_key {
-        let off_curve = (0u8..=255)
-            .map(|byte| [byte; 32])
-            .find(|key| secp256k1::XOnlyPublicKey::from_slice(key).is_err())
-            .unwrap();
-        for tier in [1, 2] {
-            providers.push(json!({
-                "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
-                "identity": "5".repeat(64), "escrow_pubkey": hex::encode(off_curve),
-            }));
-        }
+    async fn info(State(chain): State<Arc<Chain>>) -> Json<Value> {
+        Json(json!({"network": NETWORK, "last_daa_score": chain.daa.load(Ordering::SeqCst)}))
     }
-    let providers = json!({
-        "virtual_daa_score": H18_DAA, "window_daa": 18_000,
-        "cohort": providers, "window": providers,
-    });
+    async fn providers(State(chain): State<Arc<Chain>>) -> Json<Value> {
+        let mut keys = vec![escrow_pubkey_of(&MINER_KEY).unwrap()];
+        if chain.faults.unusable_key {
+            let off_curve = (0u8..=255)
+                .map(|byte| [byte; 32])
+                .find(|key| secp256k1::XOnlyPublicKey::from_slice(key).is_err());
+            keys.extend(off_curve);
+        }
+        if chain.faults.full_cohort {
+            keys.extend((10..=136u8).map(|seed| escrow_pubkey_of(&[seed; 32]).unwrap()));
+        }
+        let providers: Vec<_> = chain
+            .lineup()
+            .tiers()
+            .iter()
+            .enumerate()
+            .filter(|(tier, _)| [1, 2, 3].contains(tier))
+            .flat_map(|(tier, served)| keys.iter().map(move |key| {
+                json!({
+                    "tier": tier, "model_id": hex::encode(served.model_id),
+                    "identity": hex::encode([key[0]; 32]), "escrow_pubkey": hex::encode(key),
+                })
+            }))
+            .collect();
+        Json(json!({
+            "virtual_daa_score": chain.daa.load(Ordering::SeqCst), "window_daa": 18_000,
+            "cohort": providers, "window": providers,
+        }))
+    }
+    async fn rate(State(chain): State<Arc<Chain>>) -> Json<Value> {
+        let active = chain.lineup() == Lineup::H19;
+        Json(json!({"block_hash": "", "daa_score": 0, "active": active, "rate": RATE, "accepted_rate": RATE}))
+    }
     let app = Router::new()
-        .route(
-            "/api/v1/info",
-            get(|| async { Json(json!({"network": NETWORK, "last_daa_score": H18_DAA})) }),
-        )
-        .route(
-            "/api/v1/ai/providers",
-            get(move || async move { Json(providers) }),
-        )
+        .route("/api/v1/info", get(info))
+        .route("/api/v1/ai/providers", get(providers))
+        .route("/api/v1/krx-rate", get(rate))
         .route(
             "/api/v1/addresses/{address}/utxos",
             get(|State(chain): State<Arc<Chain>>, Path(address): Path<String>| async move {
@@ -454,6 +553,14 @@ async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
                     if *refusals > 0 {
                         *refusals -= 1;
                         let refusal = json!({"error": "Rejected transaction 00: synthetic refusal"});
+                        return (StatusCode::BAD_GATEWAY, Json(refusal)).into_response();
+                    }
+                }
+                if body["subnetwork_id"] == SUBNETWORK_ID_AI_REQUEST_PART.to_string() {
+                    let mut lost = chain.faults.lost_parts.lock().unwrap();
+                    if *lost > 0 {
+                        *lost -= 1;
+                        let refusal = json!({"error": "the request part is not one its request still misses"});
                         return (StatusCode::BAD_GATEWAY, Json(refusal)).into_response();
                     }
                 }
@@ -515,15 +622,11 @@ async fn explorer_mode_prepares_submits_and_opens_answers_without_a_node() {
                 pay_to_address_script(&wallet.address),
                 1,
                 false,
+                None,
             ),
         })
         .collect();
-    let chain = Arc::new(Chain {
-        utxos,
-        blocks: Mutex::default(),
-        submitted: Mutex::default(),
-        faults: Faults::default(),
-    });
+    let chain = Arc::new(Chain::new(utxos, Faults::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let explorer = tokio::spawn(mock_explorer(listener, chain.clone()));
@@ -588,15 +691,11 @@ async fn faulty_explorer(
                 pay_to_address_script(&wallet.address),
                 1,
                 false,
+                None,
             ),
         })
         .collect();
-    let chain = Arc::new(Chain {
-        utxos,
-        blocks: Mutex::default(),
-        submitted: Mutex::default(),
-        faults,
-    });
+    let chain = Arc::new(Chain::new(utxos, faults));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let explorer = tokio::spawn(mock_explorer(listener, chain.clone()));
@@ -775,5 +874,70 @@ async fn a_saved_answer_does_not_wait_for_another_request() {
     let again = timeout(Duration::from_secs(2), backend.complete(chat(cost, PROMPT), "chat")).await;
     let again = again.expect("a saved answer waited for the lock").unwrap();
     assert_eq!(again.receipt.request_transaction_id, paid.receipt.request_transaction_id);
+    explorer.abort();
+}
+
+/// Text of long random words, `len` bytes long, ending with the prompt the miner expects.
+fn dense(len: usize) -> String {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut text = String::new();
+    while text.len() < len {
+        text.extend((0..14).map(|_| rng.gen_range('a'..='z')));
+        text.push(' ');
+    }
+    text + PROMPT
+}
+
+#[tokio::test]
+async fn h19_prices_a_request_by_its_size_and_sends_a_long_prompt_in_parts() {
+    let directory = tempfile::tempdir().unwrap();
+    let faults = Faults { lost_parts: Mutex::new(1), full_cohort: true, ..Faults::default() };
+    let (backend, chain, explorer) = faulty_explorer(directory.path(), faults).await;
+    assert_eq!(backend.lineup().await.unwrap(), Lineup::H18);
+    chain.daa.store(H19_DAA, Ordering::SeqCst);
+    assert_eq!(backend.lineup().await.unwrap(), Lineup::H19);
+    let models = backend.models().await.unwrap();
+    let kinds: Vec<_> = models.iter().map(|model| model.kind.as_str()).collect();
+    assert_eq!(kinds, ["decision", "decision", "chat", "decision", "chat", "chat", "chat", "chat", "chat"]);
+    assert!(models.iter().all(|model| model.name != "unknown"));
+
+    let paid = backend.complete(chat(u64::MAX, PROMPT), "short").await.unwrap();
+    assert_eq!(paid.text, ANSWER);
+    let short_cost = paid.receipt.cost_sompi;
+    assert!(short_cost < models[2].cost_sompi);
+
+    // The cap applies to the price of this very request, before anything is signed.
+    let long = dense(195_000);
+    let refused = backend.complete(chat(short_cost, &long), "long").await.err().unwrap();
+    assert_eq!(refused.code, "spending_limit");
+    assert_eq!(spent(directory.path()), short_cost);
+
+    // A part refused once is sent again.
+    let paid = backend.complete(chat(u64::MAX, &long), "long").await.unwrap();
+    assert_eq!(paid.text, ANSWER);
+    assert!(paid.receipt.cost_sompi > 10 * short_cost);
+    let request = backend.store.get(&paid.receipt.request_transaction_id).unwrap();
+    assert!(request.parts.len() > 1);
+    assert_eq!(*chain.faults.lost_parts.lock().unwrap(), 0);
+    assert_eq!(chain.split.lock().unwrap()[0].2.len(), request.parts.len());
+
+    explorer.abort();
+}
+
+#[tokio::test]
+async fn h19_serves_the_new_decision_tier_and_keeps_the_daily_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backend, chain, explorer) = faulty_explorer(directory.path(), Faults::default()).await;
+    chain.daa.store(H19_DAA, Ordering::SeqCst);
+    let mut input = decision(u64::MAX);
+    input.tier = 3;
+    let decided = backend.complete(input, "decision").await.unwrap();
+    assert_eq!(decided.decision.unwrap().selected_index, 1);
+
+    backend.daily_limit = Some(decided.receipt.cost_sompi + 1);
+    let refused = backend.complete(chat(u64::MAX, PROMPT), "over").await.err().unwrap();
+    assert_eq!(refused.code, "daily_limit_reached");
+    assert_eq!(spent(directory.path()), decided.receipt.cost_sompi);
     explorer.abort();
 }

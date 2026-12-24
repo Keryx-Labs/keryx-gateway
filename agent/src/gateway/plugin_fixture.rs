@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
 };
 use keryx_consensus_core::{
-    config::params::{Lineup, is_decision_model},
+    config::params::{Lineup, inference_price_h19, is_decision_model},
     sign::verify,
     subnets::SubnetworkId,
     tx::{
@@ -13,7 +13,7 @@ use keryx_consensus_core::{
         TransactionOutput, UtxoEntry,
     },
 };
-use keryx_inference::{AiRequestPayload, escrow_pubkey_of, open_request, seal_response};
+use keryx_inference::{AiRequestPayload, PrivateRequestEnvelope, escrow_pubkey_of, open_request, seal_response};
 use keryx_rpc_core::RpcHash;
 use keryx_verifiable_inference::decision::{DecisionAnswer, DecisionRequest};
 use rand::{RngCore, rngs::OsRng};
@@ -26,6 +26,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+const RATE: u64 = 3_800_000;
 const MINER_KEY: [u8; 32] = [5; 32];
 const PROMPT: &str = "A synthetic plugin prompt.";
 const ANSWER: &str = "A synthetic plugin answer.";
@@ -118,9 +119,17 @@ async fn broadcast(State(api): State<Arc<Api>>, Json(tx): Json<SignedTx>) -> Jso
     verify(&PopulatedTransaction { tx: &tx, entries }).unwrap();
     let payload = AiRequestPayload::deserialize(&tx.payload).unwrap();
     let opened = open_request(&payload, &MINER_KEY).unwrap();
-    let body = if is_decision_model(&payload.model_id) {
+    let envelope = PrivateRequestEnvelope::parse(&payload.prompt).unwrap();
+    if let Some(tokens) = envelope.prompt_tokens {
+        let price = inference_price_h19(
+            &payload.model_id, envelope.ciphertext.len() - 16, tokens, payload.max_tokens, RATE,
+        );
+        assert_eq!(price, Some((payload.inference_reward, payload.priority_fee)));
+    }
+    let prompt = crate::budget::inflate(opened.prompt.clone());
+    let body = if is_decision_model(&payload.model_id, Lineup::H19) {
         assert_eq!(payload.max_tokens, 0);
-        let request = DecisionRequest::decode(&opened.prompt).unwrap();
+        let request = DecisionRequest::decode(&prompt).unwrap();
         let n = request.options.len();
         DecisionAnswer {
             positions: (1..=n as u32).collect(),
@@ -128,10 +137,14 @@ async fn broadcast(State(api): State<Arc<Api>>, Json(tx): Json<SignedTx>) -> Jso
         }
         .encode()
     } else {
-        assert!(String::from_utf8_lossy(&opened.prompt).contains(PROMPT));
+        assert!(String::from_utf8_lossy(&prompt).contains(PROMPT));
         ANSWER.as_bytes().to_vec()
     };
     let id = tx.id();
+    let body = match envelope.prompt_tokens {
+        Some(_) => crate::budget::deflate(&body).unwrap().to_vec(),
+        None => body,
+    };
     let sealed = seal_response(&opened.response_key, &id.as_bytes(), &body);
     api.answers.lock().unwrap().insert(
         id.to_string(),
@@ -161,6 +174,11 @@ async fn result(
 #[tokio::test]
 #[ignore = "requires the built ElizaOS plugin and its dependencies"]
 async fn elizaos_plugin_pays_seals_and_opens_requests() {
+    plugin_at(2_000, Lineup::H18).await;
+    plugin_at(5_000, Lineup::H19).await;
+}
+
+async fn plugin_at(daa: u64, lineup: Lineup) {
     let script = env::var("KERYX_PLUGIN_SMOKE_SCRIPT").expect("set the plugin smoke script path");
     let mut key = [0u8; 32];
     let pubkey = loop {
@@ -182,6 +200,7 @@ async fn elizaos_plugin_pays_seals_and_opens_requests() {
                     ScriptPublicKey::from_vec(0, spk.clone()),
                     1,
                     false,
+                    None,
                 ),
             )
         })
@@ -199,7 +218,7 @@ async fn elizaos_plugin_pays_seals_and_opens_requests() {
     let providers: Vec<_> = [1, 2]
         .map(|tier| {
             json!({
-                "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
+                "tier": tier, "model_id": hex::encode(lineup.tiers()[tier].model_id),
                 "escrow_pubkey": hex::encode(escrow_pubkey_of(&MINER_KEY).unwrap()),
             })
         })
@@ -212,7 +231,7 @@ async fn elizaos_plugin_pays_seals_and_opens_requests() {
     let app = Router::new()
         .route(
             "/api/v1/info",
-            get(|| async { Json(json!({ "last_daa_score": 5_000 })) }),
+            get(move || async move { Json(json!({ "last_daa_score": daa })) }),
         )
         .route(
             "/api/v1/addresses/{address}/utxos",
@@ -225,8 +244,12 @@ async fn elizaos_plugin_pays_seals_and_opens_requests() {
             "/api/v1/ai/providers",
             get(move || {
                 let providers = providers.clone();
-                async move { Json(json!({ "virtual_daa_score": 5_000, "window_daa": 18_000, "cohort": providers, "window": providers })) }
+                async move { Json(json!({ "virtual_daa_score": daa, "window_daa": 18_000, "cohort": providers, "window": providers })) }
             }),
+        )
+        .route(
+            "/api/v1/krx-rate",
+            get(|| async { Json(json!({ "active": true, "rate": RATE })) }),
         )
         .route("/api/v1/broadcast", post(broadcast))
         .route("/api/v1/inference/{id}", get(result))

@@ -26,9 +26,15 @@ struct Fixture {
     expired: Arc<AtomicBool>,
     /// Set to give each purchase its own transaction.
     unique: Arc<AtomicBool>,
+    /// H18 when unset.
+    lineup: Option<Lineup>,
 }
 
 impl Backend for Fixture {
+    async fn lineup(&self) -> Result<Lineup, ApiError> {
+        Ok(self.lineup.unwrap_or(Lineup::H18))
+    }
+
     fn keeps(&self, key: &str) -> Result<bool, ApiError> {
         Ok(!self.expired.load(Ordering::SeqCst) && self.seen.lock().unwrap().iter().any(|seen| seen.3 == key))
     }
@@ -105,9 +111,13 @@ impl Backend for Fixture {
 }
 
 async fn start_fixture() -> (String, Observed, tokio::task::JoinHandle<()>) {
-    let seen = Observed::default();
+    serve_fixture(Fixture::default()).await
+}
+
+async fn serve_fixture(fixture: Fixture) -> (String, Observed, tokio::task::JoinHandle<()>) {
+    let seen = fixture.seen.clone();
     let app = Gateway::router(
-        Fixture { seen: seen.clone(), ..Fixture::default() },
+        fixture,
         Zeroizing::new(TEST_KEY.into()),
         180_000_000,
         web::Mode::Off,
@@ -1199,8 +1209,25 @@ async fn a_paid_prompt_is_sure_to_fit() {
     };
     // Counted as 22,500 tokens, and 45,000 for a miner: the operator may send it, a payer may not.
     let worst = "gq".repeat(22_500);
-    assert!(crate::chat_prompt_fits(&worst, 2, 256, 256));
+    assert!(crate::budget::chat_prompt_fits(&worst, 2, 256, 256, Lineup::H18));
     assert_eq!(send(worst, 1).await, StatusCode::BAD_REQUEST);
     assert_eq!((shop.count("verify"), shop.keys().len()), (0, 0));
     assert_eq!(send("gq".repeat(15_500), 2).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn h19_routes_each_tier_to_its_kind_of_model() {
+    let (base, _, server) = serve_fixture(Fixture { lineup: Some(Lineup::H19), ..Fixture::default() }).await;
+    let client = reqwest::Client::new();
+    let post = |path: &'static str, body: Value| {
+        client.post(format!("{base}{path}")).bearer_auth(TEST_KEY).json(&body).send()
+    };
+    let chat = |model: &str| post("/chat/completions", json!({"model": model, "messages": [{"role": "user", "content": "Hi."}]}));
+    let decide = |model: &str| post("/decide", json!({"model": model, "type": "yes_no", "state": "Is the sky green?"}));
+    assert_eq!(chat("keryx-t8").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(chat("keryx-t3").await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(chat("keryx-t9").await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(decide("keryx-t3").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(decide("keryx-t4").await.unwrap().status(), StatusCode::NOT_FOUND);
+    server.abort();
 }
