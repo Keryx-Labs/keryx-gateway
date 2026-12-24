@@ -16,7 +16,7 @@ ElizaOS plugin that serves the agent's text models from Keryx miners. Each call 
 | `KERYX_DAILY_LIMIT_SOMPI` | none | Highest total per UTC day, counted by this process |
 | `KERYX_TIMEOUT_SECONDS` | `180` | Wait for an answer |
 
-Fund the wallet's address with KRX before the first call. The plugin serves the H18 lineup only.
+Fund the wallet's address with KRX before the first call. The plugin follows the network: from the First Contact upgrade (mainnet DAA 189,350,000) it uses the new models, and a request costs more with a longer prompt or a higher `maxTokens`.
 
 ## Use
 
@@ -29,7 +29,7 @@ Keryx has no embedding model: keep a local embedding plugin for the agent's memo
 
 ### Decisions
 
-Tiers 0 (Kev-4B) and 1 (GLiDE-9B) answer typed decisions with a probability per option:
+Tiers 0 (Kev-4B), 1 (GLiDE-9B) and, from First Contact, 3 (Cerno-27B) answer typed decisions with a probability per option:
 
 ```ts
 import { keryxClient } from "@keryx/plugin-keryx";
@@ -64,4 +64,4 @@ cd ../../agent
 KERYX_PLUGIN_SMOKE_SCRIPT=$PWD/../plugins/elizaos/scripts/smoke.mjs cargo test elizaos_plugin -- --ignored
 ```
 
-`src/vendor` holds copies of `keryx-ecosystem/lib` files; keep them in sync with the site.
+`src/vendor` holds copies of the site's `src/app/lib` files; keep them in sync with the site.

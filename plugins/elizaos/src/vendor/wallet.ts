@@ -114,7 +114,7 @@ export const ADDRESS_PREFIX: string = (() => {
 export const IS_TESTNET: boolean = ADDRESS_PREFIX === "keryxtest";
 
 /** Encode [version(1 byte) + pubkeyBytes(32 bytes)] into a Keryx address string. */
-function encodeKeryxAddress(version: number, pubkeyBytes: Uint8Array, prefix = ADDRESS_PREFIX): string {
+export function encodeKeryxAddress(version: number, pubkeyBytes: Uint8Array, prefix = ADDRESS_PREFIX): string {
   const raw = new Uint8Array(1 + pubkeyBytes.length);
   raw[0] = version;
   raw.set(pubkeyBytes, 1);
@@ -170,8 +170,8 @@ export function deriveKey(mnemonic: string, index = 0): WalletKey {
 
   return {
     address,
-    privateKeyHex: Buffer.from(child.privateKey).toString("hex"),
-    publicKeyHex: Buffer.from(child.publicKey).toString("hex"),
+    privateKeyHex: bytesToHex(child.privateKey),
+    publicKeyHex: bytesToHex(child.publicKey),
   };
 }
 
@@ -205,7 +205,7 @@ export function signEscrowDelegation(escrowPubkeyHex: string, privateKeyHex: str
     .update(hexToBytes(escrowPubkey))
     .digest();
   const signature = schnorr.sign(message, hexToBytes(privateKeyHex));
-  return Buffer.from(signature).toString("hex");
+  return bytesToHex(signature);
 }
 
 export function buildP2PKScript(pubkeyX: Uint8Array): Uint8Array {
@@ -243,7 +243,7 @@ export function buildEscrowScript(pubkeyHex: string, challengeWindow = 36_000): 
   script[i++] = OP_DATA_32;
   script.set(pubkey, i); i += 32;
   script[i++] = OP_CHECKSIG;
-  return Buffer.from(script).toString("hex");
+  return bytesToHex(script);
 }
 
 /** Builds the 66-byte P2PK signatureScript: OP_DATA_65 + <sig64> + <hashType>. */
@@ -255,38 +255,70 @@ function buildSigScript(sig: Uint8Array, hashType: number): Uint8Array {
   return script;
 }
 
-/** Derives the scriptPublicKey hex from a Keryx address string. */
+/**
+ * Derives the scriptPublicKey hex from a Keryx address string.
+ *
+ * The address is fully checked first: network prefix, characters, length and checksum. A single
+ * mistyped character would otherwise pay another key or script, with no way back.
+ */
 export function addressToScriptHex(address: string): string {
-  // Strip prefix and decode payload: first byte is version, next 32 are pubkeyX
   const colonIdx = address.indexOf(":");
   if (colonIdx === -1) throw new Error("Invalid address: missing prefix");
+  const prefix = address.slice(0, colonIdx);
+  if (prefix !== ADDRESS_PREFIX) {
+    throw new Error(`This address belongs to another network (expected ${ADDRESS_PREFIX}:…)`);
+  }
   const encoded = address.slice(colonIdx + 1);
+  if (encoded.length <= 8) throw new Error("Invalid address: too short");
 
-  // Decode charset to 5-bit values (exclude last 8 chars = checksum)
+  // Decode charset to 5-bit values (the last 8 characters are the checksum).
   const fiveBit = new Uint8Array(encoded.length - 8);
   for (let i = 0; i < encoded.length - 8; i++) {
     const v = REV_CHARSET[encoded.charCodeAt(i)];
-    if (v === 100) throw new Error(`Invalid character: ${encoded[i]}`);
+    if (v === undefined || v === 100) throw new Error(`Invalid character in address: ${encoded[i]}`);
     fiveBit[i] = v;
   }
 
-  const raw = conv5to8(fiveBit); // [version(1)] + [pubkeyX(32)]
-  if (raw.length < 33) throw new Error("Address payload too short");
+  const raw = conv5to8(fiveBit); // [version(1)] + [payload]
+  // The version byte selects the script: a wrong guess would send funds to a script nobody can spend.
+  const version = raw[0];
+  if (version !== ADDRESS_VERSION_PUBKEY && version !== ADDRESS_VERSION_SCRIPT_HASH) {
+    throw new Error("Unsupported address type");
+  }
+  if (raw.length !== 33) throw new Error("Invalid address: wrong length");
+  const payload = raw.slice(1, 33);
+  // Re-encoding checks the checksum and that the text is the one canonical form of this payload.
+  if (encodeKeryxAddress(version, payload, prefix) !== address) {
+    throw new Error("Invalid address: the checksum does not match. Check every character.");
+  }
+  const script = version === ADDRESS_VERSION_PUBKEY ? buildP2PKScript(payload) : buildP2SHScript(payload);
+  return bytesToHex(script);
+}
 
-  const pubkeyX = raw.slice(1, 33);
-  const script = buildP2PKScript(pubkeyX);
-  return Buffer.from(script).toString("hex");
+export const ADDRESS_VERSION_PUBKEY = 0;
+export const ADDRESS_VERSION_SCRIPT_HASH = 8;
+const OP_BLAKE2B = 0xaa;
+const OP_EQUAL = 0x87;
+
+/** Builds the 35-byte P2SH scriptPublicKey for the blake2b-256 hash of a redeem script. */
+export function buildP2SHScript(scriptHash: Uint8Array): Uint8Array {
+  const script = new Uint8Array(35);
+  script[0] = OP_BLAKE2B;
+  script[1] = OP_DATA_32;
+  script.set(scriptHash, 2);
+  script[34] = OP_EQUAL;
+  return script;
 }
 
 // ── Sighash computation (Kaspa/Keryx protocol) ───────────────────────────────
 
-interface UtxoForSigning {
+export interface UtxoForSigning {
   amount_sompi: number;
   script_version: number;
   script_public_key: string; // hex
 }
 
-interface InputForSigning {
+export interface InputForSigning {
   transaction_id: string; // hex, 32 bytes
   index: number;
   sequence: bigint;
@@ -294,13 +326,13 @@ interface InputForSigning {
   utxo: UtxoForSigning;
 }
 
-interface OutputForSigning {
+export interface OutputForSigning {
   amount: number;
   script_version: number;
   script_public_key: string; // hex
 }
 
-interface TxForSigning {
+export interface TxForSigning {
   version: number;
   inputs: InputForSigning[];
   outputs: OutputForSigning[];
@@ -404,7 +436,7 @@ function payloadHash(tx: TxForSigning): Uint8Array {
 }
 
 /** Computes the Schnorr signature hash for input[inputIndex] with SIG_HASH_ALL. */
-function calcSchnorrSigHash(tx: TxForSigning, inputIndex: number): Uint8Array {
+export function calcSchnorrSigHash(tx: TxForSigning, inputIndex: number): Uint8Array {
   const inp = tx.inputs[inputIndex];
   const h = newSigningHasher();
 
@@ -503,6 +535,9 @@ export function buildAndSignTx(
   payloadHex = "",
   subnetworkId = SUBNETWORK_ID_NATIVE
 ): BuildTxResult {
+  // A NaN amount or fee passes every comparison below and would drop the change output.
+  if (!Number.isSafeInteger(amountSompi) || amountSompi <= 0) throw new Error("Invalid amount");
+  if (!Number.isSafeInteger(feeSompi) || feeSompi < 0) throw new Error("Invalid fee");
   const needed = amountSompi + feeSompi;
 
   // Sort UTXOs: largest first, so a big send pulls from the fewest inputs and
@@ -551,6 +586,9 @@ export function buildAndSignTx(
     });
   }
 
+  const paid = totalIn - outputs.reduce((sum, o) => sum + o.amount, 0);
+  if (paid !== feeSompi) throw new Error(`Refusing to sign: the outputs leave a fee of ${paid} sompi, not ${feeSompi}`);
+
   // Build unsigned inputs
   const payloadBytes = payloadHex ? hexToBytes(payloadHex) : new Uint8Array(0);
 
@@ -589,7 +627,7 @@ export function buildAndSignTx(
     return {
       transaction_id: u.transaction_id,
       index: u.index,
-      signature_script: Buffer.from(sigScript).toString("hex"),
+      signature_script: bytesToHex(sigScript),
       sequence: MAX_SEQUENCE.toString(),
       sig_op_count: 1,
     };
@@ -613,6 +651,11 @@ export function buildAndSignTx(
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
+/** Lowercase hex of `bytes`. */
+export function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function hexToBytes(hex: string): Uint8Array {
   if (hex.length % 2 !== 0) throw new Error("Invalid hex string");
   const out = new Uint8Array(hex.length / 2);
@@ -625,9 +668,12 @@ export function hexToBytes(hex: string): Uint8Array {
 const STORAGE_MASS_PARAMETER = 1_000_000_000_000; // 1e12 — KRX uses 8 decimals like KAS
 const MASS_BUDGET = 80_000; // headroom below the 100_000 standard storage-mass limit
 
-/** Whether a request leaving `changeSompi` next to an `escrowSompi` vault stays under the storage-mass budget. */
-export function inferenceChangeFits(changeSompi: number, escrowSompi: number): boolean {
-  const escrowMass = escrowSompi > 0 ? STORAGE_MASS_PARAMETER / escrowSompi : 0;
+/**
+ * Whether a request leaving `changeSompi` next to an `escrowSompi` vault stays under the storage-mass budget.
+ * `freeVault`: from H19 the node does not charge the reward vault.
+ */
+export function inferenceChangeFits(changeSompi: number, escrowSompi: number, freeVault = false): boolean {
+  const escrowMass = escrowSompi > 0 && !freeVault ? STORAGE_MASS_PARAMETER / escrowSompi : 0;
   return changeSompi > 0 && STORAGE_MASS_PARAMETER / changeSompi + escrowMass <= MASS_BUDGET;
 }
 
@@ -640,7 +686,7 @@ export function inferenceChangeFits(changeSompi: number, escrowSompi: number): b
  * (e.g. 3.55 KRX paying a 3.5 KRX escrow) leaves a dust change whose 1/value blows the mass
  * past the node's standard limit.
  */
-export function selectInferenceUtxos(utxos: Utxo[], feeSompi: number, escrowSompi: number, currentDaaScore = 0): Utxo[] {
+export function selectInferenceUtxos(utxos: Utxo[], feeSompi: number, escrowSompi: number, currentDaaScore = 0, freeVault = false): Utxo[] {
   // block_daa_score === 0 means unconfirmed (mempool change of a just-broadcast TX) — spending
   // it would orphan-reject.
   const candidates = utxos
@@ -656,7 +702,7 @@ export function selectInferenceUtxos(utxos: Utxo[], feeSompi: number, escrowSomp
   for (const c of candidates) {
     selected.push(c);
     totalIn += c.amount_sompi;
-    if (inferenceChangeFits(totalIn - feeSompi - escrowSompi, escrowSompi)) break;
+    if (inferenceChangeFits(totalIn - feeSompi - escrowSompi, escrowSompi, freeVault)) break;
   }
   return selected;
 }
@@ -678,7 +724,7 @@ export function buildInferenceTx(
   currentDaaScore = 0,
   payloadHex = "",
   subnetworkId = SUBNETWORK_ID_NATIVE,
-  escrowOptions?: { pubkeyHex: string; amountSompi: number; vault?: boolean },
+  escrowOptions?: { pubkeyHex: string; amountSompi: number; vault?: boolean; freeVault?: boolean },
   // Inputs already chosen with `selectInferenceUtxos`, spent exactly in this order. A sealed
   // request is bound to its first input, so its inputs are fixed before the payload exists.
   preselected?: Utxo[]
@@ -697,9 +743,10 @@ export function buildInferenceTx(
 
   const escrowSompi = escrowOptions?.amountSompi ?? 0;
   const totalNeeded = feeSompi + escrowSompi;
-  const escrowMass = escrowSompi > 0 ? STORAGE_MASS_PARAMETER / escrowSompi : 0;
+  const freeVault = !!(escrowOptions?.vault && escrowOptions.freeVault);
+  const escrowMass = escrowSompi > 0 && !freeVault ? STORAGE_MASS_PARAMETER / escrowSompi : 0;
 
-  const selected = preselected ?? selectInferenceUtxos(utxos, feeSompi, escrowSompi, currentDaaScore);
+  const selected = preselected ?? selectInferenceUtxos(utxos, feeSompi, escrowSompi, currentDaaScore, freeVault);
   const totalIn = selected.reduce((sum, u) => sum + u.amount_sompi, 0);
 
   if (totalIn <= totalNeeded) {
@@ -762,7 +809,7 @@ export function buildInferenceTx(
     return {
       transaction_id: u.transaction_id,
       index: u.index,
-      signature_script: Buffer.from(sigScript).toString("hex"),
+      signature_script: bytesToHex(sigScript),
       sequence: MAX_SEQUENCE.toString(),
       sig_op_count: 1,
     };
@@ -784,6 +831,11 @@ export function buildInferenceTx(
   };
 }
 
+/** An AiRequestPart: no input, no output, no fee; the payload is the part. */
+export function buildRequestPartTx(payloadHex: string, subnetworkId: string) {
+  return { version: TX_VERSION, inputs: [], outputs: [], lock_time: 0, subnetwork_id: subnetworkId, gas: 0, payload: payloadHex };
+}
+
 /**
  * Encodes an AI inference request as a hex string to embed in a TX payload.
  * Format: "KRX:AI:1:" + JSON({"m": model, "n": max_tokens, "p": prompt})
@@ -791,7 +843,7 @@ export function buildInferenceTx(
 export function encodeAiPayload(prompt: string, model = "tinyllama-1.1b", maxTokens = 128): string {
   const json = JSON.stringify({ m: model, n: maxTokens, p: prompt });
   const bytes = new TextEncoder().encode(`KRX:AI:1:${json}`);
-  return Buffer.from(bytes).toString("hex");
+  return bytesToHex(bytes);
 }
 
 export function sompiToKrx(sompi: number): string {
@@ -823,12 +875,13 @@ export function encodeBinaryAiPayload(
   view.setBigUint64(36, toU64(inferenceRewardSompi, "inference reward"), true);
   view.setBigUint64(44, toU64(priorityFeeSompi, "priority fee"), true);
   new Uint8Array(buf).set(promptBytes, 52);
-  return Buffer.from(new Uint8Array(buf)).toString("hex");
+  return bytesToHex(new Uint8Array(buf));
 }
 
 /**
  * Address of a P2PK scriptPublicKey (`20 <32-byte pubkey> ac`, schnorr — or the `21 <33> ab`
- * ECDSA form). Null for any other script: the caller shows the raw script instead of guessing.
+ * ECDSA form) or of a P2SH one (`aa 20 <32-byte hash> 87`). Null for any other script: the
+ * caller shows the raw script instead of guessing.
  */
 export function scriptHexToAddress(scriptHex: string): string | null {
   const hex = scriptHex.trim().toLowerCase();
@@ -837,6 +890,9 @@ export function scriptHexToAddress(scriptHex: string): string | null {
   }
   if (/^21[0-9a-f]{66}ab$/.test(hex)) {
     return encodeKeryxAddress(1, hexToBytes(hex.slice(2, 68)));
+  }
+  if (/^aa20[0-9a-f]{64}87$/.test(hex)) {
+    return encodeKeryxAddress(ADDRESS_VERSION_SCRIPT_HASH, hexToBytes(hex.slice(4, 68)));
   }
   return null;
 }

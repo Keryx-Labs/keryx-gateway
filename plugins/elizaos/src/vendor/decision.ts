@@ -51,6 +51,54 @@ export function encodeDecisionRequest(r: DecisionRequest): Uint8Array {
   return new Uint8Array(out);
 }
 
+/** Inverse of `encodeDecisionRequest`; null when `b` is not a decision request. */
+export function decodeDecisionRequest(b: Uint8Array): DecisionRequest | null {
+  if (b.length < 6 || REQUEST_MAGIC.some((x, i) => b[i] !== x) || b[4] !== REQUEST_VERSION) return null;
+  const kind = (Object.keys(KIND_CODE) as DecisionKind[]).find((k) => KIND_CODE[k] === b[5]);
+  if (!kind) return null;
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const text = new TextDecoder();
+  let at = 6;
+  const take = (wide: boolean): string | null => {
+    const w = wide ? 4 : 2;
+    if (at + w > b.length) return null;
+    const len = wide ? view.getUint32(at, true) : view.getUint16(at, true);
+    at += w;
+    if (at + len > b.length) return null;
+    const s = text.decode(b.subarray(at, at + len));
+    at += len;
+    return s;
+  };
+  const state = take(true);
+  const instructions = take(true);
+  if (state === null || instructions === null || at >= b.length) return null;
+  const n = b[at++];
+  const options: DecisionOption[] = [];
+  for (let i = 0; i < n; i++) {
+    const key = take(false);
+    const description = take(false);
+    if (key === null || description === null) return null;
+    options.push({ key, description });
+  }
+  return n > 0 && at === b.length ? { kind, state, instructions, options } : null;
+}
+
+/** Plain-text view of a decision request. */
+export function decisionRequestText(r: DecisionRequest): string {
+  const head = [r.state, r.instructions].filter((s) => s.trim().length > 0).join("\n\n");
+  return `${head}\n\nOptions:\n${r.options.map((o) => `  ${optionLabel(r.kind, o)}`).join("\n")}`;
+}
+
+/** Plain-text view of a decision answer: the chosen option, then every option with its probability. */
+export function decisionAnswerText(r: DecisionRequest, answer: DecisionAnswer): string | null {
+  if (answer.scores.length !== r.options.length) return null;
+  const p = probabilities(answer.scores);
+  const best = p.indexOf(Math.max(...p));
+  const pct = (x: number) => `${(x * 100).toFixed(1)}%`.padStart(6);
+  const rows = r.options.map((o, i) => `${i === best ? "→" : " "} ${pct(p[i])}  ${optionLabel(r.kind, o)}`);
+  return `${optionLabel(r.kind, r.options[best])} (${pct(p[best]).trim()})\n\n${rows.join("\n")}`;
+}
+
 /** Options of a request from one option per line ("key: description" for a choice). */
 export function parseOptions(kind: DecisionKind, lines: string): DecisionOption[] {
   if (kind === "yesno") return [{ key: "false", description: "" }, { key: "true", description: "" }];

@@ -18,12 +18,16 @@ export interface TierModel {
   id: string;
   /** Answers decision requests only (max_tokens 0). */
   decision: boolean;
+  /** H19: price in 1e-8 USD per 1 000 prompt tokens (node `INFERENCE_PRICES_H19`). */
+  usdPerKtok?: number;
+  /** H19: context floor of the tier, in tokens. */
+  context?: number;
   tag: string;
   blurb: string;
 }
 
 /** H18 gate, per network. null = not scheduled. */
-export const H18_ACTIVATION_DAA: number | null = IS_TESTNET ? 3_000 : 171_205_000;
+export const H18_ACTIVATION_DAA: number | null = IS_TESTNET ? 1 : 171_205_000;
 
 export const LINEUP_H17: readonly TierModel[] = [
   {
@@ -109,6 +113,96 @@ export const LINEUP_H18: readonly TierModel[] = [
   },
 ];
 
+/** H19 gate, per network. Mirrors the node `H19_ACTIVATION_DAA`. */
+export const H19_ACTIVATION_DAA: number | null = IS_TESTNET ? 3_000 : 189_350_000;
+
+/** Prompt tokens an H19 request pays for, at least. */
+export const PRICE_MIN_TOKENS_H19 = 1_000;
+/** Sealed prompt bytes that cost one prompt token, at least. */
+export const PRICE_BYTES_PER_TOKEN_H19 = 4;
+/** Context tokens the node reserves beyond the prompt and the answer. */
+const CONTEXT_OVERHEAD_TOKENS = 512;
+/** Price of one token of `max_tokens`, in prompt tokens. */
+export const ANSWER_PRICE_FACTOR_H19 = 6;
+/** Units of a KRX rate per USD: 1e-10 USD per KRX (node `RATE_UNITS_PER_USD`). */
+const RATE_UNITS_PER_USD = 10_000_000_000n;
+/** KRX rate before the first publication, 0.00038 USD (node `KRX_RATE_INITIAL`). */
+export const KRX_RATE_INITIAL = 3_800_000;
+
+/**
+ * Prompt tokens an H19 request to `model` announces for an estimate of `tokens`: the paid minimum is
+ * always announced, and no more than the context holds next to the answer.
+ */
+export function announcedTokens(model: TierModel, tokens: number, maxTokens: number): number {
+  const room = (model.context ?? Infinity) - maxTokens - CONTEXT_OVERHEAD_TOKENS;
+  return Math.max(1, Math.min(Math.max(tokens, PRICE_MIN_TOKENS_H19), room));
+}
+
+/**
+ * `(reward, fee)` in sompi of an H19 request to `model` whose prompt takes `sealedLen` bytes and
+ * announces `promptTokens`, for `maxTokens` of answer at `rate` (node `inference_price_h19`): nine tenths reward, one tenth fee.
+ */
+export function requestPriceH19(model: TierModel, sealedLen: number, promptTokens: number, maxTokens: number, rate: number): { reward: number; fee: number } {
+  if (model.usdPerKtok === undefined) throw new Error(`${model.model} has no H19 price`);
+  const prompt = Math.max(promptTokens, Math.ceil(sealedLen / PRICE_BYTES_PER_TOKEN_H19), PRICE_MIN_TOKENS_H19);
+  const units = BigInt(prompt) + BigInt(maxTokens) * BigInt(ANSWER_PRICE_FACTOR_H19);
+  const divisor = BigInt(Math.max(1, rate));
+  const price = (BigInt(model.usdPerKtok) * units * (RATE_UNITS_PER_USD / 1_000n) + divisor - 1n) / divisor;
+  const fee = (price + 9n) / 10n;
+  return { reward: Number(price - fee), fee: Number(fee) };
+}
+
+/** KRX of a reference request (1 000 prompt tokens, 256 tokens of answer) at `KRX_RATE_INITIAL`. */
+const referenceKrx = (usdPerKtok: number) =>
+  Math.ceil((usdPerKtok * (PRICE_MIN_TOKENS_H19 + 256 * ANSWER_PRICE_FACTOR_H19) * 1e7) / KRX_RATE_INITIAL) / 1e8;
+
+const h18Tier = (tier: number) => LINEUP_H18.find((m) => m.tier === tier)!;
+
+export const LINEUP_H19: readonly TierModel[] = [
+  { ...h18Tier(0), reward: 25, usdPerKtok: 500, context: 65_536, minKrx: referenceKrx(500) },
+  { ...h18Tier(1), reward: 40, usdPerKtok: 800, context: 65_536, minKrx: referenceKrx(800) },
+  {
+    ...h18Tier(2), quant: "IQ3_M", reward: 55, usdPerKtok: 1_000, context: 65_536, minKrx: referenceKrx(1_000),
+    name: "gemma-4-26b-a4b-iq3m", id: "6cff8b8ada1290d69d8ca16402acde294ac456aa9cff9f92cf6102484c6aeaaa",
+  },
+  {
+    tier: 3, flag: "--high", model: "Cerno-27B", title: "Cerno 27B", quant: "Q4_K_M", vram: 24, reward: 60, minKrx: referenceKrx(1_300),
+    name: "cerno-27b", id: "f55836732daa1f6ae8306806219c87ff05ee276315a06b25f3e89804425c612a",
+    decision: true, tag: "27B params · decision model", usdPerKtok: 1_300, context: 65_536,
+    blurb: "The strongest decision model of the network, on a single 24 GB card: structured verdicts over long agent states.",
+  },
+  {
+    ...h18Tier(3), tier: 4, flag: "--very-high", quant: "Q6_K", vram: 32, reward: 95, usdPerKtok: 1_600, context: 65_536,
+    minKrx: referenceKrx(1_600), name: "inkling-2-mini-q6k", id: "0e30982fcbbdca3b388296e912fac562add3ea484aa2e5d29628f65fe014bdf2",
+  },
+  {
+    tier: 5, flag: "--ultra", model: "Qwen4-35B-A3B", title: "Qwen4 35B A3B", quant: "Q8_0", vram: 48, reward: 200, minKrx: referenceKrx(1_700),
+    name: "qwen4-35b-a3b", id: "24b29f5768b34e653c2293c92f985334ba004ac50942451f1963c394896def2d",
+    decision: false, tag: "35B params (MoE) · agents and code", usdPerKtok: 1_700, context: 65_536,
+    blurb: "A 35B mixture-of-experts with 3B active per token, near-lossless at Q8_0 on 48 GB cards. Strong on agent workflows and code.",
+  },
+  { ...h18Tier(5), tier: 6, flag: "--very-ultra", reward: 350, usdPerKtok: 1_900, context: 65_536, minKrx: referenceKrx(1_900) },
+  { ...h18Tier(6), tier: 7, flag: "--max", reward: 400, usdPerKtok: 2_200, context: 65_536, minKrx: referenceKrx(2_200) },
+  {
+    ...h18Tier(7), model: "DeepSeek-V4.1-Flash-1214", title: "DeepSeek-V4.1 Flash 1214", name: "deepseek-v4.1-flash-1214", id: "e85304ced8a86a049989922ad49b0ad2ddd552291660af6735c02be373201d67", tier: 8, flag: "--very-max", reward: 1_200, usdPerKtok: 2_500, context: 65_536, minKrx: referenceKrx(2_500) },
+];
+
+/** Network minimum fee of a standard transaction at `daa`, in sompi: 0.3 KRX, 0.003 KRX once H19 is live. */
+export function minimumTxFeeSompi(daa: number | null | undefined): number {
+  return isH19Active(daa) ? 300_000 : 30_000_000;
+}
+
+/** Mempool minimum fee of a native transaction at `daa`, in sompi: from H19 it also follows the transaction's mass. */
+export function transactionFeeSompi(daa: number | null | undefined, inputs: number, outputs: number): number {
+  const flat = minimumTxFeeSompi(daa);
+  return isH19Active(daa) ? Math.max(flat, (100 + 1_120 * inputs + 420 * outputs) * 100) : flat;
+}
+
+/** Whether H19 is live at `daa`. Unknown height = not live. */
+export function isH19Active(daa: number | null | undefined): boolean {
+  return H19_ACTIVATION_DAA !== null && daa != null && daa >= H19_ACTIVATION_DAA;
+}
+
 /** Whether H18 is live at `daa`. Unknown height = not live. */
 export function isH18Active(daa: number | null | undefined): boolean {
   return H18_ACTIVATION_DAA !== null && daa != null && daa >= H18_ACTIVATION_DAA;
@@ -116,11 +210,11 @@ export function isH18Active(daa: number | null | undefined): boolean {
 
 /** The lineup mined and served at `daa`. */
 export function lineupAt(daa: number | null | undefined): readonly TierModel[] {
-  return isH18Active(daa) ? LINEUP_H18 : LINEUP_H17;
+  return isH19Active(daa) ? LINEUP_H19 : isH18Active(daa) ? LINEUP_H18 : LINEUP_H17;
 }
 
 /** Every model of every era, for labelling past requests. */
-export const ALL_MODELS: readonly TierModel[] = [...LINEUP_H17, ...LINEUP_H18];
+export const ALL_MODELS: readonly TierModel[] = [...LINEUP_H17, ...LINEUP_H18, ...LINEUP_H19];
 
 /** `id` as shown on cards: first 8 and last 6 hex digits. */
 export const shortId = (id: string) => `${id.slice(0, 8)}...${id.slice(-6)}`;
