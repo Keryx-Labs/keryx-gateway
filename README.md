@@ -59,14 +59,35 @@ Any OpenAI client works by setting its base URL to `http://127.0.0.1:8788/v1` an
 
 ## Models
 
-`GET /v1/models` lists the chat models that have miners serving them. Tiers 0 and 1 answer typed decisions; tiers 2 to 7 answer chat. A higher tier is a larger model and costs more.
+`GET /v1/models` lists the chat models of the network, with their cost and the number of miners serving each. A higher tier is a larger model and costs more. The models below are those of the First Contact upgrade (mainnet DAA 189,350,000); the gateway follows the network and switches on its own.
 
 | Model | Use | Route |
 | --- | --- | --- |
-| `keryx-t0`, `keryx-t1` | Typed decisions | `POST /v1/decide` |
-| `keryx-t2` to `keryx-t7` | Chat and tool calling | `POST /v1/chat/completions` |
+| `keryx-t0`, `keryx-t1`, `keryx-t3` | Typed decisions | `POST /v1/decide` |
+| `keryx-t2`, `keryx-t4` to `keryx-t8` | Chat and tool calling | `POST /v1/chat/completions` |
 
-Costs are set by the network. As a reference, on mainnet in December 2026 a tier 0 decision cost 0.80 KRX, a tier 2 chat request 1.80 KRX and a tier 7 chat request 4.30 KRX.
+Before First Contact, only tiers 0 and 1 answer decisions, chat runs from tier 2 to tier 7, and each tier has a flat price.
+
+### Cost of a request
+
+From First Contact, prices are set in USD and paid in KRX at the network's rate, updated every hour. A request pays for:
+
+- its prompt, counted in tokens, with a minimum of 1,000;
+- the `max_tokens` it asks for, each counted as 6 prompt tokens, whether or not the answer uses them.
+
+| Tier | USD per million tokens |
+| --- | --- |
+| 0 | 0.005 |
+| 1 | 0.008 |
+| 2 | 0.010 |
+| 3 | 0.013 |
+| 4 | 0.016 |
+| 5 | 0.017 |
+| 6 | 0.019 |
+| 7 | 0.022 |
+| 8 | 0.025 |
+
+`cost_sompi` in `GET /v1/models` is the cost of a prompt of up to 1,000 tokens with `max_tokens` at 256. The exact cost of a request is in its receipt. The gateway counts tokens with a margin of about a fifth. The context is 64k tokens, shared by the prompt and the answer; a prompt that does not fit is refused before payment.
 
 ## Chat
 
@@ -110,7 +131,7 @@ curl http://127.0.0.1:8788/v1/decide \
 | `state` | yes | The situation to judge |
 | `instructions` | no | How to decide |
 | `options` | for `choice` and `score` | A list of `key` and `description`. A `choice` option needs a key, a `score` option a description. `yes_no` defaults to `false` then `true`. |
-| `model` | no | `keryx-t0` or `keryx-t1` (default) |
+| `model` | no | `keryx-t0`, `keryx-t1` (default) or, from First Contact, `keryx-t3` |
 
 The response holds `selected` and `options`, each with its `index`, `key`, `description`, `score` and `probability`, and the `keryx` receipt.
 
@@ -135,7 +156,7 @@ Every successful answer carries a `keryx` object.
 
 ## Spending protection and retries
 
-- **Per-request cap.** A model that costs more than `KERYX_GATEWAY_MAX_COST_SOMPI` is refused with `402 spending_limit`.
+- **Per-request cap.** A request that costs more than `KERYX_GATEWAY_MAX_COST_SOMPI` is refused with `402 spending_limit`, before anything is signed.
 - **Daily cap.** Once `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` would be exceeded for the UTC day, requests are refused with `429 daily_limit_reached`.
 - **Refused before payment.** A wrong token, an unknown model, a malformed request or a cap that would be exceeded costs nothing.
 - **No double payment.** Send an `Idempotency-Key` header with each request. If the answer is late, the gateway returns `504 keryx_request_pending` with the request transaction ID; repeating the same request with the same key returns the saved answer without paying again, including after a gateway restart. The same key with a different request is refused with `409 idempotency_conflict`. A retry without the key is a new paid request. A new request the network refuses is set aside: its inputs are free again, and its cost stays counted for the day. When Keryx pauses requests, the gateway answers `503 keryx_requests_paused`: nothing is spent, and the same key can be used again later. Saved requests and answers are kept for at least 48 hours, then removed the next time a request is signed.
@@ -169,7 +190,7 @@ Payments are verified and settled by a facilitator, [PayAI](https://facilitator.
 | `rpc` | Optional. The JSON-RPC nodes used for that check, as `base` and `solana` URLs. Free public nodes by default; they limit requests, so set your own for real traffic. |
 | `testnet` | Optional. `true` uses Base Sepolia and Solana devnet, for tests with free test USDC. |
 
-`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: keep them above the KRX cost of each tier, since the gateway's wallet pays that cost. The per-request cap and the daily limit still apply to every request. A conversation paid this way is limited to one byte per token of the model's context, about 32 KB, so that it can never be too long for the miners once the gateway has paid for it. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
+`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: the gateway's wallet pays the KRX cost, which from First Contact grows with the prompt and `max_tokens`, so set them above the cost of the longest request you accept and use `KERYX_GATEWAY_MAX_COST_SOMPI` to refuse longer ones. A refused request is not charged. The per-request cap and the daily limit still apply to every request. A conversation paid this way is limited to one byte per token of the model's context, about 64 KB, so that it can never be too long for the miners once the gateway has paid for it. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
 
 If the facilitator does not say clearly whether it collected a payment, the gateway looks the payment up on Base or Solana. It collects another payment for the same request only once the first is known to be lost. Until then it answers `502 settlement_unconfirmed`, and the agent can retry.
 
@@ -189,7 +210,7 @@ If the facilitator does not say clearly whether it collected a payment, the gate
 | `KERYX_GATEWAY_X402_CONFIG` | Unset. A JSON file that enables payment per request with x402; see above. |
 | `KERYX_EXPLORER_URL` | `https://keryx-labs.com` on mainnet, `https://testnet.keryx-labs.com` on testnet-10. |
 | `KERYX_AGENT_RPC_URL` | Unset. Set it to reach Keryx through your own node instead of the explorer API. |
-| `KERYX_API_URL` | Unset. Set it to submit through a Keryx relay (`keryx-agent-api`). |
+| `KERYX_API_URL` | Unset. Set it to submit through a Keryx relay (`keryx-agent-api`). Not available from First Contact yet. |
 
 The gateway listens on the local interface only. To reach it from another machine, put it behind an HTTPS reverse proxy and keep the token private.
 
@@ -216,7 +237,7 @@ The agent submits a request with `POST /v1/agent/requests` (a `request_key` that
 
 ## Run the hosted service
 
-This part is for operators of `keryx-agent-api`.
+This part is for operators of `keryx-agent-api`. The service handles the models served before First Contact; it does not support the upgrade yet.
 
 The server needs a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`, listening for JSON wRPC on `127.0.0.1:24110` (add `--rpclisten-json=127.0.0.1:24110` to the node's command if needed). It listens for HTTP on `127.0.0.1:8787`.
 
@@ -306,7 +327,7 @@ Copy-Item agent/target/release/keryx-agent.exe bin/windows-amd64/
 Copy-Item agent/target/release/keryx-gateway.exe bin/windows-amd64/
 ```
 
-The Rust programs use the Keryx `v1.6.9-PoM` libraries and download their dependencies from GitHub and crates.io.
+The Rust programs use the Keryx `v1.7.0-PoM` libraries and download their dependencies from GitHub and crates.io.
 
 ### Tests
 
@@ -334,4 +355,4 @@ The automated tests use synthetic requests, answers and node replies. Each frame
 ## References
 
 - [Keryx inference protocol and encryption](https://keryx-labs.com/whitepaper)
-- [Keryx node release used as the protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.9-PoM)
+- [Keryx node release used as the protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.7.0-PoM)
