@@ -1024,7 +1024,18 @@ pub(super) fn resource_url(headers: &HeaderMap, path: &str) -> String {
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
-    format!("{}://{host}{path}", if https { "https" } else { "http" })
+    // Where a reverse proxy serves the gateway, such as `/x402`.
+    let prefix = headers
+        .get("x-forwarded-prefix")
+        .and_then(|value| value.to_str().ok())
+        .filter(|prefix| {
+            prefix.len() <= 64
+                && prefix.starts_with('/')
+                && !prefix.ends_with('/')
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b))
+        })
+        .unwrap_or_default();
+    format!("{}://{host}{prefix}{path}", if https { "https" } else { "http" })
 }
 
 /// Header value from base64 text; none for an empty one.
@@ -1068,6 +1079,12 @@ mod tests {
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         headers.insert("host", HeaderValue::from_static("gw.example.com"));
         assert_eq!(resource_url(&headers, path), "https://gw.example.com/v1/chat/completions");
+        headers.insert("x-forwarded-prefix", HeaderValue::from_static("/x402"));
+        assert_eq!(resource_url(&headers, path), "https://gw.example.com/x402/v1/chat/completions");
+        for bad in ["x402", "/x402/", "/a?b"] {
+            headers.insert("x-forwarded-prefix", HeaderValue::from_static(bad));
+            assert_eq!(resource_url(&headers, path), "https://gw.example.com/v1/chat/completions");
+        }
         headers.insert("host", HeaderValue::from_static("evil.com/x?"));
         assert_eq!(resource_url(&headers, path), path);
     }

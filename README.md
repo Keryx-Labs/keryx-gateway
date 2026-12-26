@@ -212,7 +212,7 @@ If the facilitator does not say clearly whether it collected a payment, the gate
 | `KERYX_AGENT_RPC_URL` | Unset. Set it to reach Keryx through your own node instead of the explorer API. |
 | `KERYX_API_URL` | Unset. Set it to submit through a Keryx relay (`keryx-agent-api`). Not available from First Contact yet. |
 
-The gateway listens on the local interface only. To reach it from another machine, put it behind an HTTPS reverse proxy and keep the token private.
+The gateway listens on the local interface only. To reach it from another machine, put it behind an HTTPS reverse proxy and keep the token private. A proxy that serves it under a path, such as `/x402`, should send that path in `X-Forwarded-Prefix`, so that x402 clients get the right address.
 
 ## Agent frameworks
 
