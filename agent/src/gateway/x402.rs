@@ -35,12 +35,14 @@ use tokio::{
 };
 
 use self::{
+    account::Account,
     chain::{Chain, Verdict},
     proof::Proof,
 };
 use super::ApiError;
 use crate::store;
 
+pub(super) mod account;
 mod chain;
 pub(super) mod proof;
 
@@ -64,6 +66,8 @@ const SETTLE_PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
 /// Payments checked with the facilitator at the same time, and how long another one waits.
 const VERIFY_SLOTS: usize = 8;
 const VERIFY_PATIENCE: Duration = Duration::from_secs(5);
+/// How long nothing is sold once the facilitator turned the gateway itself away.
+const CLOSED_FOR: Duration = Duration::from_secs(600);
 /// How often the facilitator's fees are read again.
 const FEES_EVERY: Duration = Duration::from_secs(3600);
 /// Seconds a client's clock may be ahead.
@@ -143,6 +147,9 @@ pub(super) struct X402 {
 struct Till {
     client: Client,
     facilitator: String,
+    account: Option<Account>,
+    /// When the facilitator last turned the gateway away: no credits left, or a bad API key.
+    closed: SyncMutex<Option<Instant>>,
     chain: Chain,
     /// `Binding` of each payment key, written before the purchase is run.
     payments: PathBuf,
@@ -220,7 +227,7 @@ pub(super) struct Verified {
 impl X402 {
     /// Reads the settings and asks the facilitator what it needs for Solana. `wait` is the longest
     /// time an answer is waited for.
-    pub(super) async fn load(path: &str, data_dir: PathBuf, wait: Duration) -> Result<Self> {
+    pub(super) async fn load(path: &str, data_dir: PathBuf, wait: Duration, account: Option<Account>) -> Result<Self> {
         let settings: Settings = serde_json::from_slice(
             &fs::read(path).with_context(|| format!("read the x402 settings at {path}"))?,
         )
@@ -301,11 +308,16 @@ impl X402 {
                 "pay_to.solana must be a base58 Solana address"
             );
             // The facilitator pays the Solana fee and must be named in the requirements.
-            let supported: Value = client
-                .get(format!("{facilitator}/supported"))
+            let mut request = client.get(format!("{facilitator}/supported"));
+            if let Some(account) = &account {
+                request = request.bearer_auth(account.token(super::unix_now()));
+            }
+            let supported: Value = request
                 .send()
                 .await
                 .context("reach the x402 facilitator")?
+                .error_for_status()
+                .context("the x402 facilitator refused the gateway; check its API key")?
                 .json()
                 .await
                 .context("read the facilitator's supported networks")?;
@@ -360,6 +372,8 @@ impl X402 {
             chain: Chain { client: client.clone(), base: base_rpc, solana: solana_rpc },
             client,
             facilitator,
+            account,
+            closed: SyncMutex::default(),
             payments: data_dir.join("x402-payments"),
             settling: data_dir.join("x402-settling"),
             settled: data_dir.join("x402-settled"),
@@ -531,6 +545,9 @@ impl X402 {
                 ));
             }
         }
+        if !made && self.till.closed() {
+            return Err(payments_closed());
+        }
         let mut payment = Payment { payload, requirements, payer: None };
         let reply = {
             let slot = timeout(VERIFY_PATIENCE, self.verifying.acquire()).await;
@@ -554,6 +571,9 @@ impl X402 {
             // It may have been collected while it was being checked.
             if let Some(verified) = resume()? {
                 return Ok(verified);
+            }
+            if self.till.closed() {
+                return Err(payments_closed());
             }
             return Err(self.payment_required(price, url, "The facilitator refused the payment."));
         }
@@ -762,7 +782,7 @@ impl Till {
                 Outcome::Refused(_) | Outcome::Doubtful(None) => {}
             }
             doubtful = true;
-            let Some(pause) = pauses.next() else { return Ok(Progress::Open) };
+            let Some(pause) = pauses.next().filter(|_| !self.closed()) else { return Ok(Progress::Open) };
             sleep(*pause).await;
         }
     }
@@ -783,6 +803,11 @@ impl Till {
         }
     }
 
+    fn closed(&self) -> bool {
+        let closed = self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        closed.is_some_and(|since| since.elapsed() < CLOSED_FOR)
+    }
+
     /// The facilitator's reply, or `None` when there is none to read.
     async fn call(&self, path: &str, payment: &Payment) -> Option<Value> {
         let body = json!({
@@ -790,14 +815,20 @@ impl Till {
             "paymentPayload": payment.payload,
             "paymentRequirements": payment.requirements,
         });
-        let response = self
-            .client
-            .post(format!("{}/{path}", self.facilitator))
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
+        let mut request = self.client.post(format!("{}/{path}", self.facilitator)).json(&body);
+        if let Some(account) = &self.account {
+            request = request.bearer_auth(account.token(super::unix_now()));
+        }
+        let response = request.send().await.ok()?;
+        let status = response.status();
         let bytes = crate::relay_body(response).await.ok()?;
+        if turned_away(status, &bytes) {
+            eprintln!(
+                "keryx-gateway: the x402 facilitator refuses this gateway ({status}): out of credits, or a wrong API key. No sale for {} minutes.",
+                CLOSED_FOR.as_secs() / 60
+            );
+            *self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+        }
         serde_json::from_slice(&bytes).ok()
     }
 }
@@ -817,6 +848,26 @@ fn write(path: &Path, record: &impl Serialize) -> Result<(), ApiError> {
         .map_err(anyhow::Error::from)
         .and_then(|bytes| store::replace(path, &bytes))
         .map_err(|_| ApiError::internal())
+}
+
+/// Whether the facilitator refuses the gateway rather than one payment.
+fn turned_away(status: StatusCode, body: &[u8]) -> bool {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED => true,
+        StatusCode::FORBIDDEN => {
+            let body = String::from_utf8_lossy(body);
+            ["api_key", "exhausted"].iter().any(|reason| body.contains(reason))
+        }
+        _ => false,
+    }
+}
+
+fn payments_closed() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "payments_unavailable",
+        "This gateway cannot collect payments for now. Nothing was charged; retry later.",
+    )
 }
 
 /// Whether a refusal without a transaction can only come from the checks made before sending. Any

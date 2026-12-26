@@ -652,8 +652,10 @@ async fn mock_facilitator() -> (String, Calls) {
     let chain: Arc<Mutex<HashMap<String, (Spent, Value)>>> = Arc::default();
     let answer = |kind: &'static str, calls: Calls| {
         let chain = chain.clone();
-        axum::routing::post(move |Json(body): Json<Value>| async move {
+        axum::routing::post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(body["x402Version"], 2);
+            let token = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
+            assert_eq!(x402::account::tests::claims(token).unwrap()["sub"], "merchant");
             let payment = &body["paymentPayload"]["payload"];
             let signed = payment["authorization"].clone();
             let payer = signed["from"].as_str().unwrap_or("SolanaPayer").to_owned();
@@ -665,7 +667,13 @@ async fn mock_facilitator() -> (String, Calls) {
                 calls.iter().filter(|call| **call == (kind, nonce.clone())).count()
             };
             if kind == "verify" {
-                return Json(json!({ "isValid": mode != "forged", "payer": payer }));
+                return (StatusCode::OK, Json(json!({ "isValid": mode != "forged", "payer": payer })));
+            }
+            if mode == "dry" {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "free_tier_exhausted" })));
+            }
+            if mode == "banned" {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "policy" })));
             }
             if mode == "slow" {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -674,7 +682,7 @@ async fn mock_facilitator() -> (String, Calls) {
             chain.lock().unwrap().insert(nonce, (spent, signed));
             reply["payer"] = payer.into();
             reply["network"] = body["paymentRequirements"]["network"].clone();
-            Json(reply)
+            (StatusCode::OK, Json(reply))
         })
     };
     let spent = chain.clone();
@@ -813,7 +821,8 @@ impl Shop {
         });
         config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         fs::write(&settings, config.to_string()).unwrap();
-        let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned(), WAIT)
+        let account = x402::account::Account::new("merchant", x402::account::tests::SECRET).unwrap();
+        let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned(), WAIT, Some(account))
             .await
             .unwrap();
         let app = Gateway::router(
@@ -940,6 +949,24 @@ async fn x402_sells_at_the_network_price_plus_the_settlement_fee() {
     let old = Shop::with(json!({}), Fixture::default()).await;
     let refused = old.ask("Hello", None, WAIT).await.unwrap();
     assert_eq!(code(refused).await, (404, "model_not_for_sale".into()));
+}
+
+#[tokio::test]
+async fn x402_stops_selling_when_the_facilitator_turns_the_gateway_away() {
+    let shop = Shop::open().await;
+    // A payer the facilitator refuses closes nothing.
+    assert_eq!(code(shop.pay(authorized("a1", 1, "banned"), None).await).await.1, "settlement_unconfirmed");
+    assert_eq!(shop.pay(authorized("a2", 2, ""), None).await.status(), StatusCode::OK);
+    // Out of credits: this answer is withheld, and no other request is run.
+    assert_eq!(code(shop.pay(authorized("a3", 3, "dry"), None).await).await.1, "settlement_unconfirmed");
+    let run = shop.keys().len();
+    let refused = shop.pay(authorized("a4", 4, ""), None).await;
+    assert_eq!(code(refused).await, (503, "payments_unavailable".into()));
+    assert_eq!(shop.keys().len(), run);
+    assert_eq!(shop.count("settle"), 6);
+    // The one already made can still be collected.
+    let again = code(shop.pay(authorized("a3", 3, "dry"), None).await).await;
+    assert_eq!(again.1, "settlement_unconfirmed");
 }
 
 #[tokio::test]

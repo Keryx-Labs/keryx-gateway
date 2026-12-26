@@ -2250,6 +2250,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest",
+ "ring",
  "secp256k1",
  "serde",
  "serde_json",
