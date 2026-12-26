@@ -23,7 +23,7 @@ func main() {
 			return
 		}
 		if os.Args[1] == "--help" || os.Args[1] == "-h" {
-			fmt.Println("Keryx Agent API 0.3.0\nRun without arguments to serve the public API and MCP endpoint.\naccount-create NAME MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates a hosted account.\ndeposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates an account paid from the user's own deposit.")
+			fmt.Println("Keryx Agent API 0.3.0\nRun without arguments to serve the public API and MCP endpoint.\naccount-create NAME MAX_REQUEST_SOMPI MAX_DAILY_SOMPI creates a hosted account.\ndeposit-create NAME USER_PUBKEY MAX_DAILY_SOMPI creates an account paid from the user's own deposit.")
 			return
 		}
 		if os.Args[1] == "account-create" {
@@ -76,7 +76,7 @@ func run() error {
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	registry, err := openRegistry(filepath.Join(dir, "requests.db"), network, 4096)
+	registry, err := openRegistry(filepath.Join(dir, "requests.db"), network, hostedCapacity)
 	if err != nil {
 		return err
 	}

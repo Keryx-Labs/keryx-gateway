@@ -21,13 +21,11 @@ import (
 const (
 	maxDepositAccounts = 5000
 	depositAuthWindow  = 10 * time.Minute
-	maxDepositCap      = 100 * 100_000_000
 	maxDepositDaily    = 10_000 * 100_000_000
 )
 
 type depositRequest struct {
 	UserPubkey string `json:"user_pubkey"`
-	MaxRequest uint64 `json:"max_request_sompi"`
 	MaxDaily   uint64 `json:"max_daily_sompi"`
 	Timestamp  int64  `json:"timestamp"`
 	Signature  string `json:"signature"`
@@ -65,11 +63,11 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&input) != nil || !hashText(input.UserPubkey) || len(input.Signature) != 128 {
-		problem(w, http.StatusBadRequest, "invalid_request", "Send user_pubkey, max_request_sompi, max_daily_sompi, timestamp and signature.")
+		problem(w, http.StatusBadRequest, "invalid_request", "Send user_pubkey, max_daily_sompi, timestamp and signature.")
 		return
 	}
-	if input.MaxRequest < 80_000_000 || input.MaxRequest > maxDepositCap || input.MaxDaily < input.MaxRequest || input.MaxDaily > maxDepositDaily {
-		problem(w, http.StatusBadRequest, "invalid_limits", "The limits must cover one request, and the daily limit must cover the request limit.")
+	if input.MaxDaily == 0 || input.MaxDaily > maxDepositDaily {
+		problem(w, http.StatusBadRequest, "invalid_limits", "The daily limit must be between 1 sompi and 10000 KRX.")
 		return
 	}
 	age := time.Since(time.Unix(input.Timestamp, 0))
@@ -77,7 +75,7 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusUnauthorized, "stale_signature", "Sign the request again: its timestamp is too far from the current time.")
 		return
 	}
-	check := []string{"deposit-auth", input.UserPubkey, strconv.FormatUint(input.MaxRequest, 10), strconv.FormatUint(input.MaxDaily, 10), strconv.FormatInt(input.Timestamp, 10), input.Signature}
+	check := []string{"deposit-auth", input.UserPubkey, strconv.FormatUint(input.MaxDaily, 10), strconv.FormatInt(input.Timestamp, 10), input.Signature}
 	if _, err := h.agent.run(r.Context(), h.root, check, nil); err != nil {
 		problem(w, http.StatusUnauthorized, "invalid_signature", "The signature does not match the user key and these terms.")
 		return
@@ -95,8 +93,8 @@ func (h *hostedService) openDeposit(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply(w, http.StatusOK, map[string]any{
 			"account": created.ID, "api_key": token, "network": created.Network,
-			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey, "float_pubkey": created.FloatPubkey, "script_version": created.ScriptVersion,
-			"cap_sompi": created.MaxRequest, "max_daily_sompi": created.MaxDaily, "wallet_custody": custody(created),
+			"funding_address": created.FundingAddress, "service_pubkey": created.ServicePubkey, "script_version": created.ScriptVersion,
+			"max_daily_sompi": created.MaxDaily, "wallet_custody": custody(created),
 		})
 	}
 }
@@ -108,22 +106,22 @@ var (
 	errDepositMoved = errors.New("deposit address no longer matches its terms")
 )
 
-// depositAccountID is stable for a user key and a cap: the same terms always reach the same deposit.
-func depositAccountID(userPubkey string, cap uint64) string {
-	digest := sha256.Sum256([]byte(userPubkey + ":" + strconv.FormatUint(cap, 10)))
+// depositAccountID is stable for a user key: the same wallet always reaches the same deposit.
+func depositAccountID(userPubkey string) string {
+	digest := sha256.Sum256([]byte(userPubkey))
 	return "d-" + hex.EncodeToString(digest[:16])
 }
 
 func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) (*account, string, error) {
 	h.deposits.Lock()
 	defer h.deposits.Unlock()
-	id := depositAccountID(input.UserPubkey, input.MaxRequest)
+	id := depositAccountID(input.UserPubkey)
 	dir := filepath.Join(h.root, "accounts")
 	path := filepath.Join(dir, id+".json")
 	var saved account
 	switch raw, err := os.ReadFile(path); {
 	case err == nil:
-		if json.Unmarshal(raw, &saved) != nil || saved.UserPubkey != input.UserPubkey || saved.MaxRequest != input.MaxRequest {
+		if json.Unmarshal(raw, &saved) != nil || saved.UserPubkey != input.UserPubkey {
 			return nil, "", errors.New("saved deposit account does not match")
 		}
 		output, err := h.agent.run(ctx, filepath.Join(h.root, "wallets", id), []string{"deposit-info"}, nil)
@@ -132,14 +130,9 @@ func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) 
 		}
 		var current struct {
 			Address string `json:"funding_address"`
-			Version int    `json:"script_version"`
 		}
 		if json.Unmarshal(output, &current) != nil || current.Address != saved.FundingAddress {
 			return nil, "", errDepositMoved
-		}
-		// Accounts opened before versions learn theirs from the wallet.
-		if saved.ScriptVersion == 0 {
-			saved.ScriptVersion = current.Version
 		}
 		if input.Timestamp <= saved.AuthTime {
 			return nil, "", errDepositReplay
@@ -152,20 +145,19 @@ func (h *hostedService) issueDeposit(ctx context.Context, input depositRequest) 
 		if len(entries) >= maxDepositAccounts {
 			return nil, "", errDepositFull
 		}
-		output, err := h.agent.run(ctx, filepath.Join(h.root, "wallets", id), []string{"deposit-init", input.UserPubkey, strconv.FormatUint(input.MaxRequest, 10)}, nil)
+		output, err := h.agent.run(ctx, filepath.Join(h.root, "wallets", id), []string{"deposit-init", input.UserPubkey}, nil)
 		if err != nil {
 			return nil, "", err
 		}
 		var initialized struct {
 			Address string `json:"funding_address"`
 			Service string `json:"service_pubkey"`
-			Float   string `json:"float_pubkey"`
 			Version int    `json:"script_version"`
 		}
-		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) || (initialized.Float != "" && !hashText(initialized.Float)) || initialized.Version < 1 {
+		if json.Unmarshal(output, &initialized) != nil || initialized.Address == "" || !hashText(initialized.Service) || initialized.Version < 1 {
 			return nil, "", errors.New("wallet did not return the deposit")
 		}
-		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, MaxRequest: input.MaxRequest, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float, ScriptVersion: initialized.Version}
+		saved = account{ID: id, Network: h.server.network, FundingAddress: initialized.Address, UserPubkey: input.UserPubkey, ServicePubkey: initialized.Service, ScriptVersion: initialized.Version}
 	default:
 		return nil, "", err
 	}

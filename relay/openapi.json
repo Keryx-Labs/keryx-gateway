@@ -287,6 +287,9 @@
                 },
                 "fee_sompi": {
                   "type": "integer"
+                },
+                "usd_per_million_prompt_tokens": {
+                  "type": "number"
                 }
               }
             }
@@ -303,6 +306,12 @@
         "properties": {
           "network": {
             "$ref": "#/components/schemas/Network"
+          },
+          "parts": {
+            "type": "array",
+            "maxItems": 64,
+            "items": { "type": "string" },
+            "description": "Hex-encoded slices of the sealed prompt, in order, when the envelope announces them."
           },
           "transaction": {
             "type": "object",
@@ -437,7 +446,7 @@
           "tier": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 7
+            "maximum": 8
           },
           "model_id": {
             "$ref": "#/components/schemas/Hash",
@@ -446,7 +455,7 @@
           "prompt": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 65536
+            "maxLength": 1048576
           },
           "max_tokens": {
             "type": "integer",
@@ -459,7 +468,8 @@
           },
           "max_cost_sompi": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "Most the request may cost. Its exact price is charged."
           }
         }
       },

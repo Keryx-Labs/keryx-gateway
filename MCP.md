@@ -22,22 +22,24 @@ Ask the operator for your API key and the HTTPS URL ending in `/mcp`. Set `KERYX
 
 Ask your assistant “List the available Keryx models and their costs.” It calls `keryx_models`. Then ask “Show my Keryx account” to get the wallet's deposit address, network, and spending limits. Fund the wallet on the network shown in the account details.
 
-For a first chat request, try “Use Keryx to get a second opinion on this function. Choose an available chat model, limit the response to 256 tokens, and spend at most 1.8 KRX.” The assistant calls `keryx_ask`, saves the returned request ID, and waits at least three seconds before calling `keryx_result`. The response becomes available after the network processes the request.
+For a first chat request, try “Use Keryx to get a second opinion on this function. Choose an available chat model, limit the response to 256 tokens, and spend at most 1 KRX.” The assistant calls `keryx_ask`, saves the returned request ID, and waits at least three seconds before calling `keryx_result`. The response becomes available after the network processes the request.
 
 | Tool | Purpose |
 | --- | --- |
-| `keryx_models` | List models, availability, and the minimum cost in sompi |
+| `keryx_models` | List models, availability, the price in USD per million prompt tokens, and the cost in sompi of a short request at the current KRX rate |
 | `keryx_account` | Get the account's deposit address, network, and spending limits |
 | `keryx_ask` | Submit chat or a decision with `tier`, `request_key`, `max_cost_sompi`, and either `prompt` or `decision`. Use `model_id` from the catalog to pin the selected model. |
 | `keryx_result` | Get the status and decrypted response for a request owned by the account |
+
+`max_cost_sompi` is the most the request may cost: the service charges its exact price, and refuses the request before signing it when the price is higher. The price follows the prompt, `max_tokens` (one token of `max_tokens` costs six prompt tokens) and the KRX rate published on the chain. A long prompt is sent to the network in several parts.
 
 If a submission times out, retry with the **same `request_key` and parameters**. The service reuses the signed transaction. A new key starts a new billable request. Reserved amounts count toward the UTC day when the request was created. A request the wallet could not prepare, for example on an unfunded wallet, releases its reservation. The wallet reserves inputs used in signed transactions to prevent concurrent reuse.
 
 The endpoint uses MCP Streamable HTTP with JSON responses and supports protocol versions 2025-03-26, 2025-06-18, and 2025-11-25. Poll `keryx_result` for requests that take longer. Tests cover authentication, tool calls, retries, and account isolation through simulated MCP exchanges. Live validation in each client with a synced Keryx node and active miners is still pending.
 
-### Decisions on H18
+### Decisions
 
-After H18 activates on the selected network, tiers 0 and 1 accept typed decisions. Use `decision` in `keryx_ask` or `POST /v1/agent/requests`. Omit `prompt` and `max_tokens`. The following example submits a two-option choice to an active tier 0 model.
+Tiers 0, 1 and 3 accept typed decisions. Use `decision` in `keryx_ask` or `POST /v1/agent/requests`. Omit `prompt` and `max_tokens`. The following example submits a two-option choice to an active tier 0 model.
 
 ```json
 {
@@ -63,7 +65,7 @@ Build the API relay and the wallet component using the instructions in [README.m
 sh ./build-linux.sh
 ```
 
-Use a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`. The relay uses JSON wRPC and the wallet component uses Borsh wRPC by default. Keep the node's wRPC endpoints private.
+Use a synced Keryx node running `v1.7.0-PoM` with `--utxoindex`. The relay uses JSON wRPC and the wallet component uses Borsh wRPC by default. Keep the node's wRPC endpoints private.
 
 | Network | JSON wRPC port | Borsh wRPC port |
 | --- | --- | --- |
@@ -100,29 +102,26 @@ The wallet needs enough spendable KRX to cover the request cost and at least 0.2
 An account can also be paid from a deposit that stays under the user's control. The deposit address is the hash of a script with two branches:
 
 - the **user key** withdraws the whole deposit at any time, to any address;
-- the **service key** can only pay one inference request per transaction: one input, the change back to the same deposit address, the reward to the inference vault, and at most the per-request limit leaving the deposit.
-- new deposits use script version 2, which needs the service float: the server refuses to open a deposit unless `KERYX_AGENT_FLOAT_KEY_FILE` is set. The version and the address are saved with each deposit, and a deposit that no longer rebuilds to its saved address is refused rather than used;
-- when the operator sets a service float (`KERYX_AGENT_FLOAT_KEY_FILE`), the service key can also pay the last request of a deposit output worth exactly one request, which leaves no room for change: the float adds a second input and takes back at most what it added, and the whole output, at most the per-request limit, pays the request. A deposit of ten times the price of a request therefore pays ten requests.
+- the **service key** can only pay one inference request per transaction: one input, the change back to the same deposit address and the reward to the inference vault.
 
-The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The per-request limit is part of the script and cannot be raised later; the daily limit is enforced by the service. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
+The service therefore cannot move the funds anywhere else, and the user needs nobody's permission to take them back. The service charges the exact price of each request, within the caller's `max_cost_sompi` and the account's daily limit; these amounts are enforced by the service, not by the script. The script version and the address are saved with each deposit, and a deposit that no longer rebuilds to its saved address is refused rather than used. `keryx_account` reports `"wallet_custody": "user"` for these accounts.
 
 A user opens the account from a wallet page, which calls `POST /v1/deposits`. The route is off unless the operator starts the server with `KERYX_DEPOSIT_SIGNUP=1`: it lets anyone create accounts, and the server is not yet hardened for that on the open internet.
 
 ```json
 {
   "user_pubkey": "<32-byte x-only public key, hex>",
-  "max_request_sompi": 500000000,
   "max_daily_sompi": 5000000000,
   "timestamp": 1797000000,
   "signature": "<schnorr signature, hex>"
 }
 ```
 
-The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of the text `KeryxDepositAuthV1|<network>|<user_pubkey>|<max_request_sompi>|<max_daily_sompi>|<timestamp>`. The timestamp must be within ten minutes of the server's time. The reply gives the account name, the API key (shown once), the deposit address, the service key and float key of that deposit, and its `script_version`; the page should rebuild the script from the two keys and the limit and check that it hashes to the returned address before funding it. Sending a newer signed request for the same key and limit replaces the API key and the daily limit; a signed request is never accepted twice.
+The signature is a BIP-340 Schnorr signature by the user key over the SHA-256 of the text `KeryxDepositAuthV2|<network>|<user_pubkey>|<max_daily_sompi>|<timestamp>`. The timestamp must be within ten minutes of the server's time. The reply gives the account name, the API key (shown once), the deposit address, the service key of that deposit, and its `script_version`; the page should rebuild the script from the user key and the service key and check that it hashes to the returned address before funding it. Sending a newer signed request for the same key replaces the API key and the daily limit; a signed request is never accepted twice.
 
-A browser page on another origin must be listed in `KERYX_MCP_ORIGINS`. An operator can also create such an account on the server with `keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI`.
+A browser page on another origin must be listed in `KERYX_MCP_ORIGINS`. An operator can also create such an account on the server with `keryx-agent-api deposit-create NAME USER_PUBKEY MAX_DAILY_SOMPI`.
 
-What a deposit does not change: the service still reads prompts and answers in clear, and every deposit or withdrawal pays the network's minimum transaction fee. A stolen API key can spend the deposit on inference requests within the per-request and daily limits. A stolen service key is bound only by the script: one request per transaction, each within the per-request limit, with no limit on how many. Set the per-request limit to the price of the largest model you use.
+What a deposit does not change: the service still reads prompts and answers in clear, and every deposit or withdrawal pays the network's minimum transaction fee. A stolen API key can spend the deposit on inference requests within the daily limit. A stolen service key can spend the whole deposit, on inference requests only: keep in a deposit what the agent will use soon.
 
 ### Publish the HTTPS endpoint
 
@@ -138,7 +137,7 @@ The same account can call the HTTP API with `Authorization: Bearer YOUR_API_KEY`
 | `POST /v1/agent/requests` | Submit the same fields as `keryx_ask` |
 | `GET /v1/agent/requests/{request_id}` | Get the result for a request owned by the account |
 
-The server keeps a hosted request for 48 hours, and at most 4,096 of them at once across all accounts; it rejects new requests while that capacity is reached. After 48 hours a request's retry ID and its answer may no longer be available. The native relay tracks accepted requests for 48 hours.
+The server keeps a hosted request for 48 hours, and at most 50,000 of them at once across all accounts; it rejects new requests while that capacity is reached. After 48 hours a request's retry ID and its answer may no longer be available. The native relay tracks accepted requests for 48 hours.
 
 ## Client references
 

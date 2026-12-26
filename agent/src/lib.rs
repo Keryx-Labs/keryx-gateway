@@ -317,14 +317,13 @@ pub async fn run_agent() -> Result<()> {
     }
     let config = Config::load()?;
     // Stateless: checked before any wallet directory is opened.
-    if args[0] == "deposit-auth" && args.len() == 6 {
+    if args[0] == "deposit-auth" && args.len() == 5 {
         deposit::verify_auth(
             &config.network.to_string(),
             &args[1],
-            args[2].parse().context("invalid cap")?,
-            args[3].parse().context("invalid daily limit")?,
-            args[4].parse().context("invalid timestamp")?,
-            &args[5],
+            args[2].parse().context("invalid daily limit")?,
+            args[3].parse().context("invalid timestamp")?,
+            &args[4],
         )?;
         println!("{}", json!({"ok": true}));
         return Ok(());
@@ -347,19 +346,14 @@ pub async fn run_agent() -> Result<()> {
                 json!({
                     "network": config.network.to_string(),
                     "funding_address": deposit.address.to_string(),
-                    "script_version": store.deposit_terms()?.version(),
+                    "script_version": store.deposit_terms()?.script_version,
                 })
             );
         }
-        "deposit-init" if args.len() == 3 => {
-            // Every new deposit uses the current script, which needs the service float.
-            let float = deposit::float_key()?
-                .context("set KERYX_AGENT_FLOAT_KEY_FILE: new deposits need the service float")?;
+        "deposit-init" if args.len() == 2 => {
             let mut terms = deposit::Terms {
                 user_pubkey: args[1].to_ascii_lowercase(),
-                cap_sompi: args[2].parse().context("invalid cap in sompi")?,
-                float_pubkey: Some(hex::encode(keryx_inference::escrow_pubkey_of(&float)?)),
-                script_version: Some(deposit::SCRIPT_VERSION),
+                script_version: deposit::SCRIPT_VERSION,
                 address: None,
             };
             // Creates the service key, checks the terms, then binds them to this wallet.
@@ -380,9 +374,7 @@ pub async fn run_agent() -> Result<()> {
                     "funding_address": deposit.address.to_string(),
                     "user_pubkey": terms.user_pubkey,
                     "service_pubkey": hex::encode(keryx_inference::escrow_pubkey_of(&wallet.key)?),
-                    "cap_sompi": terms.cap_sompi,
-                    "float_pubkey": terms.float_pubkey,
-                    "script_version": terms.version(),
+                    "script_version": terms.script_version,
                     "script": hex::encode(&deposit.script),
                 })
             );
@@ -396,20 +388,27 @@ pub async fn run_agent() -> Result<()> {
             let mut bytes = Zeroizing::new(Vec::new());
             std::io::stdin().take(MAX_INPUT_LEN + 1).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 <= MAX_INPUT_LEN, "input too large");
-            let input: RequestInput = serde_json::from_slice(&bytes)?;
+            let mut input: RequestInput = serde_json::from_slice(&bytes)?;
             input.ensure_allowed()?;
             let expected_model = args
                 .get(2)
                 .map(|id| id.parse::<RpcHash>())
                 .transpose()?
                 .map(|hash| hash.as_bytes());
+            // The budget is checked apart: a retry may come with another one.
+            let budget = std::mem::take(&mut input.max_cost);
             let canonical = Zeroizing::new(serde_json::to_vec(&input)?);
+            input.max_cost = budget;
             let fingerprint = hex::encode(Sha256::digest(&canonical));
             let request = match store.prepared(key)? {
                 Some(saved) => {
                     ensure!(
                         saved.prepare_fingerprint.as_ref() == Some(&fingerprint),
                         "the preparation key belongs to a different request"
+                    );
+                    ensure!(
+                        saved.cost_sompi <= input.max_cost,
+                        node::OverBudget { cost: saved.cost_sompi }
                     );
                     if let Some(model) = expected_model {
                         ensure!(

@@ -725,6 +725,19 @@ async fn mock_facilitator() -> (String, Calls) {
                 }] }))
             }),
         )
+        .route(
+            "/pricing",
+            get(|| async {
+                let rate = |network: &str, transfer: &str, usd: &str| {
+                    json!({ "network": network, "scheme": "exact", "transferMethod": transfer, "usd": usd })
+                };
+                Json(json!({ "rates": [
+                    rate("eip155:84532", "permit2", "0.5"),
+                    rate("eip155:84532", "eip3009", "0.00133"),
+                    rate("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", "svm_transfer", "0.00082"),
+                ] }))
+            }),
+        )
         .route("/rpc", node)
         .route("/verify", answer("verify", calls.clone()))
         .route("/settle", answer("settle", calls.clone()));
@@ -785,23 +798,24 @@ impl Drop for Shop {
 
 impl Shop {
     async fn open() -> Self {
+        let prices = json!({ "keryx-t1": "0.02", "keryx-t2": "0.05" });
+        Self::with(json!({ "prices_usd": prices }), Fixture::default()).await
+    }
+
+    /// A shop with these settings on top of the usual ones.
+    async fn with(extra: Value, fixture: Fixture) -> Self {
         let (facilitator, calls) = mock_facilitator().await;
         let directory = tempfile::tempdir().unwrap();
         let settings = directory.path().join("x402.json");
-        fs::write(
-            &settings,
-            json!({
+        let mut config = json!({
                 "facilitator": facilitator, "testnet": true, "rpc": { "base": format!("{facilitator}/rpc"), "solana": format!("{facilitator}/rpc") },
-                "prices_usd": { "keryx-t1": "0.02", "keryx-t2": "0.05" },
                 "pay_to": { "base": format!("0x{}", "ab".repeat(20)), "solana": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" },
-            })
-            .to_string(),
-        )
-        .unwrap();
+        });
+        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        fs::write(&settings, config.to_string()).unwrap();
         let x402 = x402::X402::load(settings.to_str().unwrap(), directory.path().to_owned(), WAIT)
             .await
             .unwrap();
-        let fixture = Fixture::default();
         let app = Gateway::router(
             fixture.clone(),
             Zeroizing::new(TEST_KEY.into()),
@@ -887,6 +901,45 @@ fn signed(accepted: &Value, payload: Value, id: Option<&str>) -> Value {
         payment["extensions"] = json!({ "payment-identifier": { "info": { "required": false, "id": id } } });
     }
     payment
+}
+
+#[tokio::test]
+async fn x402_sells_at_the_network_price_plus_the_settlement_fee() {
+    let h19 = || Fixture { lineup: Some(Lineup::H19), ..Fixture::default() };
+    let shop = Shop::with(json!({}), h19()).await;
+    // 1 000 prompt tokens and 2 048 answer tokens at six times their price, 0.01 USD a million.
+    let price = |max_tokens: u64| (1_000 + 6 * max_tokens).div_ceil(100);
+    let amounts = async |body: Value| {
+        let reply = crate::relay_client()
+            .unwrap()
+            .post(format!("{}/chat/completions", shop.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::PAYMENT_REQUIRED);
+        let accepts = decoded(&reply, "payment-required")["accepts"].clone();
+        [0, 1].map(|rail| accepts[rail]["amount"].as_str().unwrap().parse::<u64>().unwrap())
+    };
+    let ask = |text: &str, max_tokens: u64| json!({ "model": "keryx-t2", "max_tokens": max_tokens, "messages": [{ "role": "user", "content": text }] });
+    assert_eq!(amounts(ask("Hello", 256)).await, [price(256) + 1_330, price(256) + 820]);
+    assert_eq!(amounts(ask("Hello", 4_096)).await, [price(4_096) + 1_330, price(4_096) + 820]);
+    assert!(amounts(ask(&"a long prompt ".repeat(2_000), 256)).await[0] > price(256) + 1_330);
+
+    let paid = shop.pay(authorized("a1", 1, ""), None).await;
+    assert_eq!(paid.status(), StatusCode::OK);
+    assert_eq!(shop.count("settle"), 1);
+
+    // Fees set by the operator replace the list.
+    let set = Shop::with(json!({ "fees_usd": { "base": "0.002", "solana": "0" } }), h19()).await;
+    let accepts = set.accepts().await;
+    let of = |rail: usize| accepts[rail]["amount"].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(of(0) - of(1), 2_000);
+
+    // An older lineup has no price in dollars.
+    let old = Shop::with(json!({}), Fixture::default()).await;
+    let refused = old.ask("Hello", None, WAIT).await.unwrap();
+    assert_eq!(code(refused).await, (404, "model_not_for_sale".into()));
 }
 
 #[tokio::test]

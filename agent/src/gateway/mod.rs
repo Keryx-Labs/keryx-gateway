@@ -169,13 +169,14 @@ impl<B: Backend> Gateway<B> {
         .map_err(|_| ApiError::internal())?
     }
 
-    /// Verifies an x402 payment for `input` when the request is paid that way, and returns the
+    /// Verifies an x402 payment for `input`, whose network price is `price`, when the request is paid that way, and returns the
     /// idempotency key of the Keryx request: the payment's own for x402, else the header's.
     async fn admit(
         &self,
         access: &Access,
         headers: &HeaderMap,
         input: &RequestInput,
+        price: Option<u64>,
         lineup: Lineup,
         path: &str,
     ) -> Result<(String, Option<x402::Verified>), ApiError> {
@@ -188,7 +189,7 @@ impl<B: Backend> Gateway<B> {
                 }
                 let url = x402::resource_url(headers, path);
                 let keeps = |key: &str| self.backend.keeps(key);
-                let verified = x402.verify(headers, input.tier(), &url, keeps).await?;
+                let verified = x402.verify(headers, x402.price(input.tier(), price)?, &url, keeps).await?;
                 Ok((verified.key.clone(), Some(verified)))
             }
             _ => Ok((request_key(headers)?, None)),
@@ -266,6 +267,14 @@ async fn to_the_end(
     tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
+/// What a request that `pays` costs on the network, in millionths of a dollar.
+fn network_price(pays: bool, input: &RequestInput, lineup: Lineup) -> Option<u64> {
+    if !pays {
+        return None;
+    }
+    crate::node::request_price(input, lineup, prompt::added_tokens(input))
+}
+
 /// The tier named by `model` when `lineup` serves it with a model that `accepts` keeps.
 fn served_tier(model: &str, lineup: Lineup, accepts: impl Fn(&[u8; 32]) -> bool) -> Option<u8> {
     let [digit @ b'0'..=b'9'] = model.strip_prefix("keryx-t")?.as_bytes() else { return None };
@@ -299,6 +308,7 @@ async fn list_models<B: Backend>(
                     "tier": model.tier, "name": model.name, "model_id": model.model_id,
                     "cost_sompi": model.cost_sompi, "eligible_miners": model.eligible_miners,
                     "price_usd": gateway.x402.as_ref().and_then(|x402| x402.price_usd(model.tier)),
+                    "x402": gateway.x402.as_ref().and_then(|x402| x402.terms(&model.model_id)),
                 },
             })
         })
@@ -320,17 +330,19 @@ async fn chat_completion<B: Backend>(
         )
     })?;
     let lineup = gateway.backend.lineup().await?;
-    let chat::ChatInput {
-        model,
-        input,
-        stream,
-        tools,
-    } = {
+    let (chat::ChatInput { model, input, stream, tools }, price) = {
         let (max_cost, web) = (gateway.max_cost, gateway.web);
-        gateway.read(&access, move || request.into_input(max_cost, web, lineup)).await?
+        let pays = matches!(access, Access::Pay);
+        gateway
+            .read(&access, move || {
+                let read = request.into_input(max_cost, web, lineup)?;
+                let price = network_price(pays, &read.input, lineup);
+                Ok((read, price))
+            })
+            .await?
     };
     let (key, verified) = gateway
-        .admit(&access, &headers, &input, lineup, "/v1/chat/completions")
+        .admit(&access, &headers, &input, price, lineup, "/v1/chat/completions")
         .await?;
     to_the_end(
         verified.is_some(),
@@ -457,9 +469,15 @@ async fn decide<B: Backend>(
     })?;
     let lineup = gateway.backend.lineup().await?;
     let max_cost = gateway.max_cost;
-    let decide::DecideInput { model, input } =
-        gateway.read(&access, move || request.into_input(max_cost, lineup)).await?;
-    let (key, verified) = gateway.admit(&access, &headers, &input, lineup, "/v1/decide").await?;
+    let pays = matches!(access, Access::Pay);
+    let (decide::DecideInput { model, input }, price) = gateway
+        .read(&access, move || {
+            let read = request.into_input(max_cost, lineup)?;
+            let price = network_price(pays, &read.input, lineup);
+            Ok((read, price))
+        })
+        .await?;
+    let (key, verified) = gateway.admit(&access, &headers, &input, price, lineup, "/v1/decide").await?;
     to_the_end(
         verified.is_some(),
         answer_decision(gateway, key, verified, model, input),

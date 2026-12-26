@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"hash/fnv"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,6 +21,8 @@ import (
 var openAPI []byte
 
 const scanInterval = 3 * time.Second
+
+var partRetryDelay = time.Second
 
 type server struct {
 	rpc        rpcCaller
@@ -148,6 +152,21 @@ func (s *server) info(ctx context.Context) (nodeInfo, error) {
 	return info, err
 }
 
+// krxRate is the rate requests are priced at, in 1e-10 USD per KRX.
+func (s *server) krxRate(ctx context.Context) (uint64, error) {
+	var reply struct {
+		Active bool   `json:"active"`
+		Rate   uint64 `json:"rate"`
+	}
+	if err := s.rpc.call(ctx, "getKrxRate", struct{}{}, &reply); err != nil {
+		return 0, err
+	}
+	if !reply.Active || reply.Rate == 0 {
+		return 0, errors.New("the network has no KRX rate yet")
+	}
+	return reply.Rate, nil
+}
+
 func (s *server) modelList(w http.ResponseWriter, r *http.Request) {
 	info, err := s.info(r.Context())
 	if err != nil {
@@ -186,8 +205,19 @@ func (s *server) modelList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	rate := uint64(0)
+	if active && list[0].Price != 0 {
+		if rate, err = s.krxRate(r.Context()); err != nil {
+			upstreamError(w, err)
+			return
+		}
+	}
 	for i := range list {
-		list[i].Fee = minimumFee
+		if list[i].Price != 0 {
+			list[i] = list[i].list(rate)
+		} else {
+			list[i].Fee = minimumFee
+		}
 		list[i].Cost = list[i].Reward + list[i].Fee
 	}
 	reply(w, http.StatusOK, map[string]any{
@@ -203,18 +233,19 @@ func (s *server) lock(id string) *sync.Mutex {
 }
 
 func (s *server) submit(w http.ResponseWriter, r *http.Request) {
-	const limit = 300 << 10
+	const limit = 3 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var received struct {
 		Network     string          `json:"network"`
 		Transaction json.RawMessage `json:"transaction"`
+		Parts       []string        `json:"parts"`
 	}
 	if err := decoder.Decode(&received); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			problem(w, http.StatusRequestEntityTooLarge, "request_too_large", "The body limit is 300 KiB.")
+			problem(w, http.StatusRequestEntityTooLarge, "request_too_large", "The body limit is 3 MiB.")
 			return
 		}
 		problem(w, http.StatusBadRequest, "invalid_json", "Supply a network and a signed Keryx transaction.")
@@ -233,7 +264,16 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusBadRequest, "invalid_transaction", "Use the native Keryx JSON transaction format.")
 		return
 	}
-	request, err := tx.validateRequest()
+	parts := make([][]byte, 0, len(received.Parts))
+	for _, text := range received.Parts {
+		part, err := hex.DecodeString(text)
+		if err != nil {
+			problem(w, http.StatusBadRequest, "invalid_transaction", "Prompt parts must be hexadecimal.")
+			return
+		}
+		parts = append(parts, part)
+	}
+	request, err := tx.validateRequest(parts)
 	if err != nil {
 		problem(w, http.StatusBadRequest, "invalid_transaction", err.Error())
 		return
@@ -251,6 +291,9 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if entry != nil && (entry.Submitted || entry.ConfirmedIn != "" || len(entry.Answers) > 0) {
+		if !s.sendParts(w, r, entry, parts) {
+			return
+		}
 		publishStatus(w, http.StatusAccepted, entry, s.network)
 		return
 	}
@@ -317,8 +360,58 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 			storeError(w, err)
 			return
 		}
+		if !s.sendParts(w, r, entry, parts) {
+			return
+		}
 	}
 	publishStatus(w, http.StatusAccepted, entry, s.network)
+}
+
+// partAttempts tries each part again while its request spreads.
+const partAttempts = 4
+
+// sendParts sends the prompt parts the network does not have yet. On failure it answers the caller,
+// who sends the same request again.
+func (s *server) sendParts(w http.ResponseWriter, r *http.Request, entry *record, parts [][]byte) bool {
+	if len(entry.Answers) > 0 {
+		return true
+	}
+	for entry.PartsSent < len(parts) {
+		index := entry.PartsSent
+		part := partTransaction(entry.ID, index, parts[index])
+		var err error
+		for attempt := 0; attempt < partAttempts; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(partRetryDelay):
+				}
+			}
+			var receipt struct {
+				ID string `json:"transactionId"`
+			}
+			err = s.rpc.call(r.Context(), "submitTransaction", map[string]any{"transaction": part, "allowOrphan": false}, &receipt)
+			var rejection *rpcRejection
+			if errors.As(err, &rejection) && (strings.Contains(rejection.Message, "already in the mempool") || strings.Contains(rejection.Message, "already accepted")) {
+				err = nil
+			}
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			log.Printf("Prompt part %d of %s: %v", index, entry.ID, err)
+			w.Header().Set("Retry-After", "1")
+			problem(w, http.StatusServiceUnavailable, "parts_incomplete", "The request was sent but not its whole prompt. Send the same request again now.")
+			return false
+		}
+		entry.PartsSent++
+		if err := s.registry.save(entry); err != nil {
+			storeError(w, err)
+			return false
+		}
+	}
+	return true
 }
 
 type chainBatch struct {
@@ -477,6 +570,7 @@ func fetchChain(ctx context.Context, rpc rpcCaller, cursor string) (chainBatch, 
 			Block struct {
 				Verbose struct {
 					Blues []string `json:"mergeSetBluesHashes"`
+					Reds  []string `json:"mergeSetRedsHashes"`
 				} `json:"verboseData"`
 			} `json:"block"`
 		}
@@ -484,18 +578,20 @@ func fetchChain(ctx context.Context, rpc rpcCaller, cursor string) (chainBatch, 
 		if err := rpc.call(ctx, "getBlock", map[string]any{"hash": block, "includeTransactions": false}, &chainBlock); err != nil {
 			return chainBatch{}, err
 		}
-		for _, blue := range chainBlock.Block.Verbose.Blues {
-			if read[blue] || lookups >= maxMergesetLookups {
+		// A block once started is read in full: the next scan could not get past it otherwise.
+		mergeset := append(chainBlock.Block.Verbose.Blues, chainBlock.Block.Verbose.Reds...)
+		for _, hash := range mergeset {
+			if read[hash] {
 				continue
 			}
-			read[blue] = true
+			read[hash] = true
 			var merged struct {
 				Block struct {
 					Transactions []blockTransaction `json:"transactions"`
 				} `json:"block"`
 			}
 			lookups++
-			if err := rpc.call(ctx, "getBlock", map[string]any{"hash": blue, "includeTransactions": true}, &merged); err != nil {
+			if err := rpc.call(ctx, "getBlock", map[string]any{"hash": hash, "includeTransactions": true}, &merged); err != nil {
 				return chainBatch{}, err
 			}
 			resolve(merged.Block.Transactions)

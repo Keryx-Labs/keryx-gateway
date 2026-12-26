@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,6 +29,12 @@ var hostedBucket = []byte("hosted-tasks-v1")
 // hostedRetention is how long a hosted request stays in the registry, like its signed transaction.
 const hostedRetention = 48 * time.Hour
 
+// hostedCapacity bounds the requests kept across all accounts.
+const hostedCapacity = 50_000
+
+// maxPromptBytes is the largest prompt or decision state accepted before its tokens are counted.
+const maxPromptBytes = 1 << 20
+
 var errUnknownRequest = errors.New("unknown request ID")
 
 type account struct {
@@ -35,17 +42,16 @@ type account struct {
 	Network        string `json:"network"`
 	TokenHash      string `json:"token_sha256"`
 	FundingAddress string `json:"funding_address"`
-	MaxRequest     uint64 `json:"max_request_sompi"`
-	MaxDaily       uint64 `json:"max_daily_sompi"`
-	Disabled       bool   `json:"disabled"`
+	// Limit per request the operator set, if any.
+	MaxRequest uint64 `json:"max_request_sompi,omitempty"`
+	MaxDaily   uint64 `json:"max_daily_sompi"`
+	Disabled   bool   `json:"disabled"`
 	// Set for a deposit account: the funds sit at an address only this user key can withdraw
 	// from, and the service key can spend them on inference requests only.
 	UserPubkey string `json:"user_pubkey,omitempty"`
 	// The service key of that deposit, and the time of the last signed request for it.
 	ServicePubkey string `json:"service_pubkey,omitempty"`
-	// The service float that completes a deposit output's last request, part of the deposit script.
-	FloatPubkey string `json:"float_pubkey,omitempty"`
-	// Version of the deposit script; 0 on accounts opened before versions.
+	// Version of the deposit script.
 	ScriptVersion int   `json:"script_version,omitempty"`
 	AuthTime      int64 `json:"auth_time,omitempty"`
 }
@@ -77,7 +83,7 @@ func (d decisionInput) validate() error {
 	if d.Type != "choice" && d.Type != "score" && d.Type != "yes_no" {
 		return errors.New("decision type must be choice, score or yes_no")
 	}
-	// Match the wallet's H18 context check, including the margin for option templates.
+	// The wallet checks the exact token count of the active model.
 	size := 15 + len(*d.State) + len(d.Instructions)
 	for _, option := range d.Options {
 		if option.Key == nil || (d.Type == "choice" && *option.Key == "") || (d.Type == "score" && option.Description == "") {
@@ -88,7 +94,7 @@ func (d decisionInput) validate() error {
 	if d.Type == "yes_no" && (len(d.Options) != 2 || *d.Options[0].Key != "false" || *d.Options[1].Key != "true") {
 		return errors.New("yes_no options must be ordered false, then true")
 	}
-	if size > 32_768-512 {
+	if size > maxPromptBytes {
 		return errors.New("the decision must fit the model's context")
 	}
 	return nil
@@ -133,13 +139,33 @@ func (agent nativeAgent) run(ctx context.Context, wallet string, args []string, 
 	command.Stdin = bytes.NewReader(input)
 	var output bytes.Buffer
 	command.Stdout = &output
+	var failure bytes.Buffer
+	command.Stderr = &failure
 	if err := command.Run(); err != nil {
+		if reason := publicReason(failure.String()); reason != "" {
+			return nil, errors.New(reason)
+		}
+		log.Printf("Wallet operation %s failed: %v: %.300s", args[0], err, failure.String())
 		return nil, fmt.Errorf("wallet operation %s failed; check node readiness, wallet funding and reserved inputs", args[0])
 	}
-	if output.Len() > 2<<20 {
+	if output.Len() > 3<<20 {
 		return nil, errors.New("wallet response too large")
 	}
 	return output.Bytes(), nil
+}
+
+// publicReason returns the wallet's own explanation when the caller can act on it.
+func publicReason(failure string) string {
+	line, _, _ := strings.Cut(strings.TrimPrefix(failure, "Error: "), "\n")
+	for _, known := range []string{
+		"the request would cost", "wallet needs", "the wallet's change is not spendable", "no eligible miner",
+		"the prompt ", "max_tokens must", "the decision ", "Not sent:",
+	} {
+		if strings.HasPrefix(line, known) {
+			return line
+		}
+	}
+	return ""
 }
 
 func validAccount(id string) bool {
@@ -192,12 +218,12 @@ func agentBinary() (string, error) {
 	return filepath.Join(filepath.Dir(executable), name), nil
 }
 
-// createDeposit opens an account paid from the user's own deposit: NAME USER_PUBKEY then the limits.
+// createDeposit opens an account paid from the user's own deposit: NAME USER_PUBKEY then the daily limit.
 func createDeposit(args []string) error {
-	if len(args) != 4 || !hashText(args[1]) {
-		return errors.New("usage: keryx-agent-api deposit-create NAME USER_PUBKEY MAX_REQUEST_SOMPI MAX_DAILY_SOMPI")
+	if len(args) != 3 || !hashText(args[1]) {
+		return errors.New("usage: keryx-agent-api deposit-create NAME USER_PUBKEY MAX_DAILY_SOMPI")
 	}
-	return createAccountFor([]string{args[0], args[2], args[3]}, args[1])
+	return createAccountFor([]string{args[0], "0", args[2]}, args[1])
 }
 
 func createAccount(args []string) error {
@@ -213,8 +239,8 @@ func createAccountFor(args []string, userPubkey string) error {
 		return err
 	}
 	perDay, err := strconv.ParseUint(args[2], 10, 64)
-	if err != nil || perRequest < 80_000_000 || perRequest > perDay {
-		return errors.New("limits must cover one request and max_daily must cover max_request")
+	if err != nil || perDay == 0 || perRequest > perDay || (perRequest == 0 && userPubkey == "") {
+		return errors.New("the limits must be positive and max_daily must cover max_request")
 	}
 	network := env("KERYX_NETWORK", "mainnet")
 	if network != "mainnet" && network != "testnet-10" {
@@ -240,8 +266,7 @@ func createAccountFor(args []string, userPubkey string) error {
 	agent := nativeAgent{binary: binary, network: network}
 	command := []string{"init"}
 	if userPubkey != "" {
-		// The per-request limit is also the cap written into the deposit script.
-		command = []string{"deposit-init", userPubkey, args[1]}
+		command = []string{"deposit-init", userPubkey}
 	}
 	output, err := agent.run(context.Background(), filepath.Join(root, "wallets", args[0]), command, nil)
 	if err != nil {
@@ -250,10 +275,9 @@ func createAccountFor(args []string, userPubkey string) error {
 	var initialized struct {
 		Address string `json:"funding_address"`
 		Service string `json:"service_pubkey"`
-		Float   string `json:"float_pubkey"`
 		Version int    `json:"script_version"`
 	}
-	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" || (initialized.Float != "" && !hashText(initialized.Float)) {
+	if err := json.Unmarshal(output, &initialized); err != nil || initialized.Address == "" {
 		return errors.New("wallet did not return its funding address")
 	}
 	secret := make([]byte, 32)
@@ -262,7 +286,7 @@ func createAccountFor(args []string, userPubkey string) error {
 	}
 	token := "kx_" + args[0] + "_" + hex.EncodeToString(secret)
 	hash := sha256.Sum256([]byte(token))
-	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service, FloatPubkey: initialized.Float, ScriptVersion: initialized.Version}
+	account := account{ID: args[0], Network: network, TokenHash: hex.EncodeToString(hash[:]), FundingAddress: initialized.Address, MaxRequest: perRequest, MaxDaily: perDay, UserPubkey: userPubkey, ServicePubkey: initialized.Service, ScriptVersion: initialized.Version}
 	data, err := json.MarshalIndent(account, "", "  ")
 	if err != nil {
 		return err
@@ -341,7 +365,7 @@ func (h *hostedService) reserve(a *account, entry *hostedTask) error {
 				return err
 			}
 		}
-		if kept >= 4096 {
+		if kept >= hostedCapacity {
 			return errors.New("hosted request registry is full")
 		}
 		used, err := dailyUsage(bucket, a, entry.Created)
@@ -357,6 +381,31 @@ func (h *hostedService) reserve(a *account, entry *hostedTask) error {
 		}
 		return bucket.Put(key, encoded)
 	})
+}
+
+// budget is the most a new request may cost: the caller's cap, the operator's limit and what the
+// daily limit leaves.
+func (h *hostedService) budget(a *account, cap uint64, now time.Time) (uint64, error) {
+	var used uint64
+	err := h.server.registry.db.View(func(tx *bolt.Tx) error {
+		var err error
+		used, err = dailyUsage(tx.Bucket(hostedBucket), a, now)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if used >= a.MaxDaily {
+		return 0, errors.New("the daily spending limit is reached")
+	}
+	budget := min(cap, a.MaxDaily-used)
+	if a.MaxRequest != 0 {
+		budget = min(budget, a.MaxRequest)
+	}
+	if budget == 0 {
+		return 0, errors.New("max_cost_sompi must be positive")
+	}
+	return budget, nil
 }
 
 func dailyUsage(bucket *bolt.Bucket, a *account, now time.Time) (uint64, error) {
@@ -413,8 +462,8 @@ func (h *hostedService) dropTask(a *account, id string) error {
 }
 
 func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (any, error) {
-	if input.Tier < 0 || input.Tier >= len(h18Models) || len(input.Key) < 1 || len(input.Key) > 128 {
-		return nil, errors.New("provide a request_key and tier 0 to 7")
+	if input.Tier < 0 || input.Tier >= len(h19Models) || len(input.Key) < 1 || len(input.Key) > 128 {
+		return nil, errors.New("provide a request_key and tier 0 to 8")
 	}
 	if input.ModelID != "" && !hashText(input.ModelID) {
 		return nil, errors.New("model_id must be the lowercase hash from the model catalog")
@@ -423,7 +472,7 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 		if input.Tokens == 0 {
 			input.Tokens = 256
 		}
-		if strings.TrimSpace(input.Prompt) == "" || len(input.Prompt) > 65536 || input.Tokens < 1 || input.Tokens > 4096 {
+		if strings.TrimSpace(input.Prompt) == "" || len(input.Prompt) > maxPromptBytes || input.Tokens < 1 || input.Tokens > 4096 {
 			return nil, errors.New("chat requires a prompt and max_tokens 1 to 4096")
 		}
 	} else {
@@ -465,17 +514,20 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 		if (selected.Kind == decisionModel) != (input.Decision != nil) {
 			return nil, fmt.Errorf("this tier requires a %s request", selected.Kind)
 		}
-		cost := selected.Reward + minimumFee
-		if input.Cap < cost || cost > a.MaxRequest {
+		task = &hostedTask{ID: id, Fingerprint: fingerprint, Created: time.Now().UTC(), ModelID: selected.ID}
+		// The exact price is known once the wallet has read the prompt: until then the whole budget is held.
+		if task.Cost, err = h.budget(a, input.Cap, task.Created); err != nil {
+			return nil, err
+		}
+		if selected.Price == 0 && task.Cost < selected.Reward+minimumFee {
 			return nil, errors.New("the request exceeds its spending limit")
 		}
-		task = &hostedTask{ID: id, Fingerprint: fingerprint, Cost: cost, Created: time.Now().UTC(), ModelID: selected.ID}
 		if err := h.reserve(a, task); err != nil {
 			return nil, err
 		}
 	} else if task.Fingerprint != fingerprint {
 		return nil, errors.New("request_key already belongs to a different request")
-	} else if input.Cap < task.Cost || task.Cost > a.MaxRequest {
+	} else if input.Cap < task.Cost || (a.MaxRequest != 0 && task.Cost > a.MaxRequest) {
 		return nil, errors.New("the request exceeds its spending limit")
 	}
 	if task.TransactionID == "" {
@@ -502,9 +554,10 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 			ID   string `json:"transaction_id"`
 			Cost uint64 `json:"cost_sompi"`
 		}
-		if json.Unmarshal(raw, &receipt) != nil || !hashText(receipt.ID) || receipt.Cost != task.Cost {
+		if json.Unmarshal(raw, &receipt) != nil || !hashText(receipt.ID) || receipt.Cost == 0 || receipt.Cost > task.Cost {
 			return nil, errors.New("wallet returned an unexpected signed request")
 		}
+		task.Cost = receipt.Cost
 		task.TransactionID = receipt.ID
 		if err := h.saveTask(a, task); err != nil {
 			return nil, err
@@ -583,7 +636,10 @@ func (h *hostedService) accountInfo(a *account) (any, error) {
 		used, err = dailyUsage(tx.Bucket(hostedBucket), a, time.Now())
 		return err
 	})
-	info := map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_request_sompi": a.MaxRequest, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": custody(a), "day_timezone": "UTC", "unit": "sompi (1 KRX = 100000000 sompi)"}
+	info := map[string]any{"account": a.ID, "network": a.Network, "funding_address": a.FundingAddress, "max_daily_sompi": a.MaxDaily, "reserved_today_sompi": used, "wallet_custody": custody(a), "day_timezone": "UTC", "unit": "sompi (1 KRX = 100000000 sompi)"}
+	if a.MaxRequest != 0 {
+		info["max_request_sompi"] = a.MaxRequest
+	}
 	var balance struct {
 		Balance uint64 `json:"balance"`
 	}
@@ -593,9 +649,6 @@ func (h *hostedService) accountInfo(a *account) (any, error) {
 	if a.UserPubkey != "" {
 		info["user_pubkey"] = a.UserPubkey
 		info["service_pubkey"] = a.ServicePubkey
-		if a.FloatPubkey != "" {
-			info["float_pubkey"] = a.FloatPubkey
-		}
 		if a.ScriptVersion != 0 {
 			info["script_version"] = a.ScriptVersion
 		}
@@ -622,8 +675,11 @@ func (r *internalResponse) Write(data []byte) (int, error) {
 	return r.body.Write(data)
 }
 
+// maxHostedBody leaves room for the JSON escapes of the largest prompt.
+const maxHostedBody = 2 << 20
+
 func readObject(r *http.Request, value any) error {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 300<<10))
+	decoder := json.NewDecoder(io.LimitReader(r.Body, maxHostedBody))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		return err

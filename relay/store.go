@@ -20,10 +20,12 @@ const (
 )
 
 type record struct {
-	ID          string             `json:"transaction_id"`
-	Cursor      string             `json:"cursor"`
-	Created     time.Time          `json:"created_at"`
-	Submitted   bool               `json:"submitted"`
+	ID        string    `json:"transaction_id"`
+	Cursor    string    `json:"cursor"`
+	Created   time.Time `json:"created_at"`
+	Submitted bool      `json:"submitted"`
+	// Prompt parts the network has taken, in order.
+	PartsSent   int                `json:"parts_sent,omitempty"`
 	ConfirmedIn string             `json:"confirmed_in,omitempty"`
 	Answers     []blockchainAnswer `json:"answers"`
 	LastScan    time.Time          `json:"last_scan"`

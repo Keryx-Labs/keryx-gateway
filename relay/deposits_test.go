@@ -24,18 +24,18 @@ var goodSignature = strings.Repeat("ab", 64)
 func (wallet *depositWallet) run(_ context.Context, _ string, args []string, _ []byte) ([]byte, error) {
 	switch args[0] {
 	case "deposit-auth":
-		if len(args) != 6 || args[5] != goodSignature {
+		if len(args) != 5 || args[4] != goodSignature {
 			return nil, errors.New("bad signature")
 		}
 		return []byte(`{"ok":true}`), nil
 	case "deposit-init":
 		wallet.created++
-		return json.Marshal(map[string]any{"funding_address": "keryx:ptest" + args[2], "service_pubkey": strings.Repeat("cd", 32), "float_pubkey": strings.Repeat("ef", 32), "script_version": 2})
+		return json.Marshal(map[string]any{"funding_address": "keryx:ptest", "service_pubkey": strings.Repeat("cd", 32), "script_version": 3})
 	case "deposit-info":
 		if wallet.moved {
-			return json.Marshal(map[string]any{"funding_address": "keryx:pmoved", "script_version": 2})
+			return json.Marshal(map[string]any{"funding_address": "keryx:pmoved", "script_version": 3})
 		}
-		return json.Marshal(map[string]any{"funding_address": "keryx:ptest500000000", "script_version": 2})
+		return json.Marshal(map[string]any{"funding_address": "keryx:ptest", "script_version": 3})
 	}
 	return nil, errors.New("unexpected wallet operation")
 }
@@ -82,7 +82,7 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 		return res.Code, decoded
 	}
 	terms := func(timestamp int64, signature string) map[string]any {
-		return map[string]any{"user_pubkey": user, "max_request_sompi": 500_000_000, "max_daily_sompi": 5_000_000_000, "timestamp": timestamp, "signature": signature}
+		return map[string]any{"user_pubkey": user, "max_daily_sompi": 5_000_000_000, "timestamp": timestamp, "signature": signature}
 	}
 	account := func(key string) int {
 		request := httptest.NewRequest("GET", "/v1/account", nil)
@@ -102,9 +102,9 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 		t.Fatalf("foreign origin accepted: %d", code)
 	}
 	low := terms(now, goodSignature)
-	low["max_request_sompi"] = 1
+	low["max_daily_sompi"] = 0
 	if code, _ := post(low, ""); code != 400 {
-		t.Fatalf("limit below one request accepted: %d", code)
+		t.Fatalf("empty daily limit accepted: %d", code)
 	}
 	if wallet.created != 0 {
 		t.Fatal("a refused request created a deposit")
@@ -130,8 +130,8 @@ func TestDepositAccountCreationAndKeyRenewal(t *testing.T) {
 	if account(first) != 401 || account(renewed["api_key"].(string)) != 200 || wallet.created != 1 {
 		t.Fatal("renewal must replace the key without creating another deposit")
 	}
-	if renewed["script_version"] != float64(2) || renewed["float_pubkey"] != strings.Repeat("ef", 32) {
-		t.Fatalf("the reply must carry the script version and float key: %v", renewed)
+	if renewed["script_version"] != float64(3) {
+		t.Fatalf("the reply must carry the script version: %v", renewed)
 	}
 	// A deposit that no longer rebuilds to its saved address is never handed out again.
 	wallet.moved = true

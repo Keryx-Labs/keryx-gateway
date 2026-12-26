@@ -17,7 +17,8 @@ type rpcCaller interface {
 type nodeEndpoint string
 
 type rpcRejection struct {
-	Code uint64 `json:"code"`
+	Code    uint64 `json:"code"`
+	Message string `json:"message"`
 }
 
 func (e *rpcRejection) Error() string {

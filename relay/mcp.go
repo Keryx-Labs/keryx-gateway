@@ -45,19 +45,19 @@ func toolCatalog() []mcpTool {
 	}, "type", "state", "options")
 	ask := objectSchema(map[string]any{
 		"request_key":    map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
-		"tier":           map[string]any{"type": "integer", "minimum": 0, "maximum": 7},
+		"tier":           map[string]any{"type": "integer", "minimum": 0, "maximum": 8},
 		"model_id":       map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Expected model ID from keryx_models."},
-		"prompt":         map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
+		"prompt":         map[string]any{"type": "string", "minLength": 1, "maxLength": maxPromptBytes},
 		"max_tokens":     map[string]any{"type": "integer", "minimum": 0, "maximum": 4096, "description": "Chat defaults to 256. Decisions use zero."},
 		"decision":       decision,
-		"max_cost_sompi": map[string]any{"type": "integer", "minimum": 1},
+		"max_cost_sompi": map[string]any{"type": "integer", "minimum": 1, "description": "Most this request may cost. Only its exact price is charged."},
 	}, "request_key", "tier", "max_cost_sompi")
 	ask["oneOf"] = []any{
 		map[string]any{"required": []string{"prompt"}, "not": map[string]any{"required": []string{"decision"}}},
 		map[string]any{"required": []string{"decision"}, "not": map[string]any{"required": []string{"prompt"}}, "properties": map[string]any{"max_tokens": map[string]any{"const": 0}}},
 	}
 	return []mcpTool{
-		{Name: "keryx_models", Description: "List Keryx inference models, current eligible miners and minimum request costs. One KRX is 100000000 sompi.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
+		{Name: "keryx_models", Description: "List Keryx inference models, current eligible miners and prices. usd_per_million_prompt_tokens is the price; a token of max_tokens costs six prompt tokens. cost_sompi is an example at the current KRX rate: 1000 prompt tokens and a 256-token answer. One KRX is 100000000 sompi.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
 		{Name: "keryx_account", Description: "Read this API key's funding address, balance, request limits and today's reserved spend. Amounts are in sompi of KRX: one KRX is 100000000 sompi. wallet_custody is user when only the user can withdraw the funds, server when the service operator holds the wallet.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
 		{Name: "keryx_ask", Description: "Submit a paid chat or decision request to Keryx. This hosted service processes the plaintext. Check keryx_models for the active tier and model ID. Supply a stable request_key and spending cap in sompi. Retry with the same key and arguments to reuse the transaction. Returns request_id for keryx_result.", InputSchema: ask, Annotations: map[string]bool{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}},
 		{Name: "keryx_result", Description: "Get a Keryx request's status and any decrypted answer for this account. Poll no faster than every three seconds. Request ID comes from keryx_ask.", InputSchema: objectSchema(map[string]any{"request_id": map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$"}}, "request_id"), Annotations: read},
@@ -98,7 +98,7 @@ func (h *hostedService) mcp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var message mcpRequest
-	r.Body = http.MaxBytesReader(w, r.Body, 300<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, maxHostedBody)
 	if err := readObject(r, &message); err != nil {
 		mcpError(w, nil, -32700, "Parse error")
 		return
@@ -242,7 +242,7 @@ func (h *hostedService) rest(handler func(http.ResponseWriter, *http.Request, *a
 
 func (h *hostedService) restAsk(w http.ResponseWriter, r *http.Request, a *account) {
 	var input askInput
-	r.Body = http.MaxBytesReader(w, r.Body, 300<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, maxHostedBody)
 	if err := readObject(r, &input); err != nil {
 		problem(w, 400, "invalid_request", "Provide JSON with a prompt or decision, tier, request_key and max_cost_sompi.")
 		return

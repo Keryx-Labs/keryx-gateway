@@ -19,13 +19,17 @@ pub(crate) struct Augment {
     pub(super) question: Zeroizing<String>,
 }
 
+/// Most tokens the date line and the web results add to a chat prompt.
+pub(super) fn added_tokens(input: &RequestInput) -> usize {
+    let web = input.augment.as_ref().is_some_and(|augment| augment.web_query.is_some());
+    DATE_RESERVE + if web { web::BUDGET_BYTES + DATE_RESERVE } else { 0 }
+}
+
 /// Whether a chat prompt is sure to fit its model with all that is added to it, since a token is at
 /// least one byte. Asked of clients who pay per request: a prompt made to be dropped by the miners
 /// would cost the operator its price.
 pub(super) fn surely_fits(input: &RequestInput, lineup: Lineup) -> bool {
-    let web = input.augment.as_ref().is_some_and(|augment| augment.web_query.is_some());
-    let added = DATE_RESERVE + if web { web::BUDGET_BYTES + DATE_RESERVE } else { 0 };
-    input.decision.is_some() || input.prompt.len() + added <= budget::prompt_tokens(input.tier, input.max_tokens, lineup)
+    input.decision.is_some() || input.prompt.len() + added_tokens(input) <= budget::prompt_tokens(input.tier, input.max_tokens, lineup)
 }
 
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];

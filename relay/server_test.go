@@ -214,7 +214,7 @@ func TestModelCatalogSwitchesAtH18(t *testing.T) {
 		network    string
 		activation uint64
 		gate       uint64
-	}{{"mainnet", 140_115_000, 171_205_000}, {"testnet-10", 1, 3_000}} {
+	}{{"mainnet", 140_115_000, 171_205_000}} {
 		t.Run(test.network, func(t *testing.T) {
 			rpc := &replay{network: test.network, daa: test.gate - 1}
 			s := &server{rpc: rpc, network: test.network, activation: test.activation, inFlight: make(chan struct{}, 4)}

@@ -10,6 +10,7 @@ use keryx_consensus_core::{
     },
     constants::{SOMPI_PER_KASPA, TX_VERSION},
     sign::{Signed, sign_with_multiple_v2},
+    krx_rate::RATE_UNITS_PER_USD,
     subnets::{SUBNETWORK_ID_AI_REQUEST, SUBNETWORK_ID_AI_REQUEST_PART},
     tx::{
         MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint,
@@ -378,10 +379,7 @@ impl Node {
             Err(error) if !wait_for_change && error.downcast_ref::<ChangeMaturing>().is_some() => {
                 return Err(error);
             }
-            Err(error) => match self.select_completed(daa, reserved, reward + fee).await? {
-                Some(selected) => selected,
-                None => return Err(error),
-            },
+            Err(error) => return Err(error),
         };
         let recent = self.providers(Some(SEAL_WINDOW_DAA)).await?;
         ensure!(
@@ -637,61 +635,6 @@ impl Node {
         }
         bail!("wallet needs {required} spendable sompi, including change")
     }
-
-    /// For a deposit output that covers `cost` but not the change: that output and a float
-    /// output, when the deposit accepts a float and the float key is set.
-    async fn select_completed(
-        &self,
-        virtual_daa_score: u64,
-        reserved: &Outpoints,
-        cost: u64,
-    ) -> Result<Option<Vec<RpcUtxosByAddressesEntry>>> {
-        let Some(deposit) = &self.wallet.deposit else { return Ok(None) };
-        let Some(float_spk) = &deposit.float_spk else { return Ok(None) };
-        let Some(float_key) = crate::deposit::float_key()? else { return Ok(None) };
-        ensure!(
-            crate::deposit::pubkey_spk(&keryx_inference::escrow_pubkey_of(&float_key)?) == *float_spk,
-            "the float key does not match this deposit"
-        );
-        let usable = |entry: &RpcUtxosByAddressesEntry| {
-            entry.utxo_entry.block_daa_score.saturating_add(REORG_BUFFER_DAA) <= virtual_daa_score
-                && !entry.utxo_entry.is_coinbase
-                && !reserved.contains(&(entry.outpoint.transaction_id, entry.outpoint.index))
-        };
-        let Some(last) = self
-            .utxos()
-            .await?
-            .into_iter()
-            .filter(|entry| {
-                usable(entry)
-                    && entry.utxo_entry.script_public_key == deposit.spk
-                    && (cost..cost + MIN_CHANGE).contains(&entry.utxo_entry.amount)
-                    && entry.utxo_entry.amount <= deposit.cap
-            })
-            .min_by_key(|entry| entry.utxo_entry.amount)
-        else {
-            return Ok(None);
-        };
-        let float_address = keryx_txscript::extract_script_pub_key_address(float_spk, self.network.into())
-            .map_err(|e| anyhow!("{e}"))?;
-        let floats: Vec<_> = self
-            .utxos_at(&float_address)
-            .await?
-            .into_iter()
-            .filter(|entry| {
-                usable(entry)
-                    && entry.utxo_entry.script_public_key == *float_spk
-                    && entry.utxo_entry.amount >= MIN_CHANGE
-            })
-            .collect();
-        ensure!(
-            !floats.is_empty(),
-            "the service float has no spendable output to complete this request"
-        );
-        // Accounts share the float: a random output makes two of them picking the same one rare.
-        let float = floats[(rand::random::<u64>() % floats.len() as u64) as usize].clone();
-        Ok(Some(vec![last, float]))
-    }
 }
 
 /// What is known after trying to broadcast a transaction.
@@ -810,6 +753,21 @@ fn request_prompt(
     Ok((body, budget::announced_tokens(tokens, input.tier, input.max_tokens)))
 }
 
+/// What a request costs at the network's prices, in millionths of a dollar, when `added` tokens
+/// join its chat prompt before it is sealed. `None` when it cannot be sent or has no such price.
+pub(crate) fn request_price(input: &RequestInput, lineup: Lineup, added: usize) -> Option<u64> {
+    // At this rate a sompi is worth 1e-11 USD.
+    const RATE: u64 = RATE_UNITS_PER_USD / 1_000;
+    let model = lineup.tiers().get(usize::from(input.tier))?.model_id;
+    let (body, mut tokens) = request_prompt(input, lineup, &model).ok()?;
+    if input.decision.is_none() {
+        let read = budget::token_estimate(&input.prompt, lineup) + added;
+        tokens = budget::announced_tokens(read, input.tier, input.max_tokens);
+    }
+    let (reward, fee) = inference_price_h19(&model, body.len(), tokens, input.max_tokens, RATE)?;
+    Some((reward + fee).div_ceil(100_000))
+}
+
 /// The prompt as sealed for `recipients`: raw DEFLATE behind the magic when it does not fit as is.
 fn fit_payload(prompt: Zeroizing<Vec<u8>>, recipients: usize) -> Result<Zeroizing<Vec<u8>>> {
     let room = max_private_prompt_len(recipients);
@@ -839,45 +797,19 @@ fn sign_request(
         .iter()
         .map(|entry| entry.utxo_entry.amount)
         .sum::<u64>();
-    // A deposit output completed by the float: the float gets its own amount back, the fee is
-    // exactly `fee`, and whatever the deposit output holds beyond the reward also goes to the vault.
-    let completed = wallet.deposit.as_ref().filter(|_| utxos.len() == 2);
-    let change = match completed {
-        Some(deposit) => {
-            let float_spk = deposit.float_spk.clone().context("this deposit takes no float")?;
-            ensure!(
-                utxos[1].utxo_entry.script_public_key == float_spk
-                    && utxos[0].utxo_entry.amount >= reward + fee
-                    && utxos[0].utxo_entry.amount <= deposit.cap,
-                "the float cannot complete this request"
-            );
-            TransactionOutput::new(utxos[1].utxo_entry.amount, float_spk)
-        }
-        None => TransactionOutput::new(
+    let outputs = vec![
+        TransactionOutput::new(
             total - reward - fee,
             match &wallet.deposit {
                 Some(deposit) => deposit.spk.clone(),
                 None => pay_to_address_script(&wallet.address),
             },
         ),
-    };
-    let to_vault = match completed {
-        Some(_) => utxos[0].utxo_entry.amount - fee,
-        None => reward,
-    };
-    let outputs = vec![
-        change,
         TransactionOutput::new(
-            to_vault,
+            reward,
             ScriptPublicKey::new(0, INFERENCE_VAULT_SCRIPT.to_vec().into()),
         ),
     ];
-    if let Some(deposit) = &wallet.deposit {
-        ensure!(
-            reward + fee <= deposit.cap,
-            "the request costs more than the deposit allows per request"
-        );
-    }
     let entries = utxos
         .into_iter()
         .map(|entry| UtxoEntry::from(entry.utxo_entry))
@@ -891,10 +823,6 @@ fn sign_request(
         0,
         payload,
     );
-    if let Some(deposit) = completed {
-        let float_key = crate::deposit::float_key()?.context("the float key is not set")?;
-        return deposit.sign_completed(tx, entries, &wallet.key, &float_key);
-    }
     if let Some(deposit) = &wallet.deposit {
         return deposit.sign(tx, entries, &wallet.key, false);
     }

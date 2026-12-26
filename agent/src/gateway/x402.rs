@@ -15,6 +15,9 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE},
 };
+use keryx_consensus_core::config::params::{
+    INFERENCE_ANSWER_PRICE_FACTOR_H19, INFERENCE_PRICE_MIN_TOKENS_H19, INFERENCE_PRICES_H19,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -23,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{Arc, Mutex as SyncMutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -61,6 +64,8 @@ const SETTLE_PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
 /// Payments checked with the facilitator at the same time, and how long another one waits.
 const VERIFY_SLOTS: usize = 8;
 const VERIFY_PATIENCE: Duration = Duration::from_secs(5);
+/// How often the facilitator's fees are read again.
+const FEES_EVERY: Duration = Duration::from_secs(3600);
 /// Seconds a client's clock may be ahead.
 const CLOCK_MARGIN: u64 = 600;
 /// Answers a payer may leave uncollected within `UNPAID_WINDOW` before being refused.
@@ -74,8 +79,12 @@ struct Settings {
     /// Base URL of the facilitator; PayAI by default.
     #[serde(default = "default_facilitator")]
     facilitator: String,
-    /// USD price of one request, per model id (`keryx-t0` … `keryx-t8`), as a decimal string.
-    prices_usd: BTreeMap<String, String>,
+    /// Fixed USD price of one request, per model id (`keryx-t0` … `keryx-t8`), as a decimal string.
+    /// Without it, each request costs its network price plus the facilitator's fee.
+    prices_usd: Option<BTreeMap<String, String>>,
+    /// USD fee of one settlement; read from the facilitator's price list by default.
+    #[serde(default)]
+    fees_usd: PerNetwork,
     /// Where USDC is received, per network.
     pay_to: PerNetwork,
     /// Seconds a signed payment stays valid.
@@ -106,11 +115,23 @@ struct Rail {
     asset: &'static str,
     pay_to: String,
     extra: Value,
+    /// Name of its transfers in the facilitator's price list.
+    transfer: &'static str,
+}
+
+/// Settlement fee of each rail, in USDC units.
+#[derive(Clone)]
+struct Fees {
+    now: Vec<u64>,
+    /// The ones before: a payment signed as they changed is still taken.
+    before: Vec<u64>,
 }
 
 pub(super) struct X402 {
-    prices: BTreeMap<u8, u64>,
+    /// Fixed prices, in USDC units. `None` sells each request at its network price plus the fee.
+    prices: Option<BTreeMap<u8, u64>>,
     rails: Vec<Rail>,
+    fees: Arc<SyncMutex<Fees>>,
     timeout: u64,
     /// Seconds a new payment must still be valid for.
     validity: u64,
@@ -227,15 +248,19 @@ impl X402 {
             (shortest..=3600).contains(&timeout),
             "max_timeout_seconds must be between {shortest} (KERYX_GATEWAY_WAIT_SECONDS plus a margin) and 3600"
         );
-        let mut prices = BTreeMap::new();
-        for (model, usd) in &settings.prices_usd {
+        let mut prices = settings.prices_usd.is_some().then(BTreeMap::new);
+        for (model, usd) in settings.prices_usd.iter().flatten() {
             let tier = model
                 .strip_prefix("keryx-t")
                 .and_then(|tier| tier.parse::<u8>().ok())
                 .with_context(|| format!("unknown model {model} in prices_usd"))?;
-            prices.insert(tier, usdc_units(usd).with_context(|| format!("price of {model}"))?);
+            let units = usdc_units(usd).with_context(|| format!("price of {model}"))?;
+            prices.get_or_insert_default().insert(tier, units);
         }
-        ensure!(!prices.is_empty(), "set at least one price in prices_usd");
+        ensure!(
+            prices.as_ref().is_none_or(|prices| !prices.is_empty()),
+            "set at least one price in prices_usd, or leave it out to sell at the network's prices"
+        );
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
@@ -266,6 +291,7 @@ impl X402 {
                 pay_to,
                 // EIP-712 domain of the USDC contract, signed by the client.
                 extra: json!({ "name": base.2, "version": "2", "assetTransferMethod": "eip3009" }),
+                transfer: "eip3009",
             });
         }
         if let Some(pay_to) = settings.pay_to.solana {
@@ -305,9 +331,31 @@ impl X402 {
                 asset: solana.1,
                 pay_to,
                 extra,
+                transfer: "svm_transfer",
             });
         }
         ensure!(!rails.is_empty(), "set pay_to.base, pay_to.solana or both");
+        let set = |network: &str| match network.starts_with("solana:") {
+            true => settings.fees_usd.solana.as_deref(),
+            false => settings.fees_usd.base.as_deref(),
+        };
+        let now = if prices.is_some() {
+            vec![0; rails.len()]
+        } else if rails.iter().all(|rail| set(rail.network).is_some()) {
+            rails
+                .iter()
+                .map(|rail| set(rail.network).and_then(fee_units).context("invalid amount in fees_usd"))
+                .collect::<Result<_>>()?
+        } else {
+            listed_fees(&client, &facilitator, &rails).await.context(
+                "read the settlement fees of the x402 facilitator; set fees_usd for each network if it lists none",
+            )?
+        };
+        let listed = prices.is_none() && !rails.iter().all(|rail| set(rail.network).is_some());
+        let fees = Arc::new(SyncMutex::new(Fees { before: now.clone(), now }));
+        if listed {
+            tokio::spawn(follow_fees(Arc::downgrade(&fees), client.clone(), facilitator.clone(), rails.clone()));
+        }
         let till = Till {
             chain: Chain { client: client.clone(), base: base_rpc, solana: solana_rpc },
             client,
@@ -324,6 +372,7 @@ impl X402 {
         Ok(Self {
             prices,
             rails,
+            fees,
             timeout,
             validity,
             verifying: Semaphore::new(VERIFY_SLOTS),
@@ -331,38 +380,65 @@ impl X402 {
         })
     }
 
-    /// USD price of a model, for the model list.
+    /// Fixed USD price of a model, for the model list.
     pub(super) fn price_usd(&self, tier: u8) -> Option<String> {
-        self.prices.get(&tier).map(|units| usd_text(*units))
+        self.prices.as_ref()?.get(&tier).map(|units| usd_text(*units))
     }
 
-    fn requirements(&self, tier: u8) -> Result<Vec<Value>, ApiError> {
-        let amount = self.prices.get(&tier).ok_or_else(|| {
+    /// What makes the price of a request to a model sold at its network price.
+    pub(super) fn terms(&self, model_id: &str) -> Option<Value> {
+        if self.prices.is_some() {
+            return None;
+        }
+        let (_, price) = INFERENCE_PRICES_H19.iter().find(|(id, _)| hex::encode(id) == model_id)?;
+        // The network counts in 1e-8 USD per 1 000 tokens.
+        let million = price * 10;
+        let fees: BTreeMap<_, _> =
+            self.rails.iter().zip(self.fees().now).map(|(rail, fee)| (rail.network, usd_text(fee))).collect();
+        Some(json!({
+            "usd_per_million_prompt_tokens": usd_text(million),
+            "usd_per_million_answer_tokens": usd_text(million * INFERENCE_ANSWER_PRICE_FACTOR_H19),
+            "minimum_prompt_tokens": INFERENCE_PRICE_MIN_TOKENS_H19,
+            "payment_fee_usd": fees,
+        }))
+    }
+
+    /// Price of a request to `tier` before fees, in USDC units; `network` is what the network asks.
+    pub(super) fn price(&self, tier: u8, network: Option<u64>) -> Result<u64, ApiError> {
+        match &self.prices {
+            Some(prices) => prices.get(&tier).copied(),
+            None => network,
+        }
+        .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
                 "model_not_for_sale",
-                "This model cannot be paid for with x402 on this gateway.",
+                "This request cannot be paid for with x402 on this gateway.",
             )
-        })?;
-        Ok(self
-            .rails
+        })
+    }
+
+    fn fees(&self) -> Fees {
+        self.fees.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    fn requirements(&self, price: u64, fees: &[u64]) -> Vec<Value> {
+        self.rails
             .iter()
-            .map(|rail| {
+            .zip(fees)
+            .map(|(rail, fee)| {
                 json!({
-                    "scheme": "exact", "network": rail.network, "amount": amount.to_string(),
+                    "scheme": "exact", "network": rail.network, "amount": (price + fee).to_string(),
                     "asset": rail.asset, "payTo": rail.pay_to,
                     "maxTimeoutSeconds": self.timeout, "extra": rail.extra,
                 })
             })
-            .collect())
+            .collect()
     }
 
-    /// The 402 reply listing what a request for `tier` costs on each network.
-    pub(super) fn payment_required(&self, tier: u8, url: &str, reason: &'static str) -> ApiError {
-        let accepts = match self.requirements(tier) {
-            Ok(accepts) => accepts,
-            Err(error) => return error,
-        };
+    /// The 402 reply listing what a request of this `price` costs on each network.
+    fn payment_required(&self, price: u64, url: &str, reason: &'static str) -> ApiError {
+        let accepts = self.requirements(price, &self.fees().now);
         let required = json!({
             "x402Version": VERSION,
             "error": reason,
@@ -391,12 +467,12 @@ impl X402 {
     pub(super) async fn verify(
         &self,
         headers: &HeaderMap,
-        tier: u8,
+        price: u64,
         url: &str,
         keeps: impl Fn(&str) -> Result<bool, ApiError>,
     ) -> Result<Verified, ApiError> {
         let Some(signature) = headers.get(SIGNATURE_HEADER) else {
-            return Err(self.payment_required(tier, url, "Pay for this request with x402."));
+            return Err(self.payment_required(price, url, "Pay for this request with x402."));
         };
         let payload: Value = signature
             .to_str()
@@ -406,13 +482,13 @@ impl X402 {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(|| ApiError::invalid("PAYMENT-SIGNATURE must be base64-encoded JSON."))?;
         if payload["x402Version"] != VERSION {
-            return Err(self.payment_required(tier, url, "Only x402 version 2 is accepted."));
+            return Err(self.payment_required(price, url, "Only x402 version 2 is accepted."));
         }
         let id = payment_id(&payload)?.map(str::to_owned);
         let accepted = &payload["accepted"];
         let network = accepted["network"].as_str().unwrap_or_default();
         if !self.rails.iter().any(|rail| rail.network == network) {
-            return Err(self.payment_required(tier, url, "The payment is not on one of the listed networks."));
+            return Err(self.payment_required(price, url, "The payment is not on one of the listed networks."));
         }
         let proof = Proof::read(network, &payload["payload"]).ok_or_else(|| {
             ApiError::invalid("The payment must be exactly an EIP-3009 authorization on Base, or a transaction on Solana.")
@@ -427,16 +503,18 @@ impl X402 {
             return Ok(verified);
         }
         // The client names the requirements it paid against: they must be exactly one of ours.
+        let fees = self.fees();
         let requirements = self
-            .requirements(tier)?
+            .requirements(price, &fees.now)
             .into_iter()
+            .chain(self.requirements(price, &fees.before))
             .find(|ours| {
                 ["scheme", "network", "amount", "asset", "payTo"]
                     .iter()
                     .all(|field| accepted[field] == ours[field])
             })
             .ok_or_else(|| {
-                self.payment_required(tier, url, "The payment does not match this request's price.")
+                self.payment_required(price, url, "The payment does not match this request's price.")
             })?;
         let bound = self.till.binding(&proof.key)?.map(|bound| bound.purchase);
         // Once its Keryx request is made, a payment is taken as it is.
@@ -447,7 +525,7 @@ impl X402 {
             let now = super::unix_now();
             if end < now + self.validity || end > now + self.timeout + CLOCK_MARGIN {
                 return Err(self.payment_required(
-                    tier,
+                    price,
                     url,
                     "The payment must be valid for maxTimeoutSeconds, no less and no more.",
                 ));
@@ -477,11 +555,11 @@ impl X402 {
             if let Some(verified) = resume()? {
                 return Ok(verified);
             }
-            return Err(self.payment_required(tier, url, "The facilitator refused the payment."));
+            return Err(self.payment_required(price, url, "The facilitator refused the payment."));
         }
         // The check itself takes time.
         if !made && proof.valid_before.is_some_and(|end| end < super::unix_now() + self.validity) {
-            return Err(self.payment_required(tier, url, "The payment expires too soon. Sign a new one."));
+            return Err(self.payment_required(price, url, "The payment expires too soon. Sign a new one."));
         }
         // EVM addresses are the same in any case; Solana ones are not.
         payment.payer = reply["payer"].as_str().filter(|payer| !payer.is_empty()).map(|payer| {
@@ -826,6 +904,50 @@ fn usdc_units(usd: &str) -> Result<u64> {
     Ok(units)
 }
 
+/// USDC units of a settlement fee, rounded up. Unlike a price, it may be zero.
+fn fee_units(usd: &str) -> Option<u64> {
+    let units = usd.parse::<f64>().ok()? * 10f64.powi(USDC_DECIMALS as i32);
+    // No settlement costs a dollar: such a list is wrong.
+    (0.0..1_000_000.0).contains(&units).then(|| (units - 1e-6).ceil().max(0.0) as u64)
+}
+
+/// The fee of each rail in the facilitator's price list.
+async fn listed_fees(client: &Client, facilitator: &str, rails: &[Rail]) -> Result<Vec<u64>> {
+    let list: Value =
+        client.get(format!("{facilitator}/pricing")).send().await?.error_for_status()?.json().await?;
+    rails
+        .iter()
+        .map(|rail| {
+            list["rates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|rate| {
+                    rate["scheme"] == "exact"
+                        && rate["network"] == rail.network
+                        && rate["transferMethod"] == rail.transfer
+                })
+                .and_then(|rate| fee_units(rate["usd"].as_str()?))
+                .with_context(|| format!("no fee listed for {}", rail.network))
+        })
+        .collect()
+}
+
+/// Keeps the fees up to date for as long as they are used. A list that cannot be read changes nothing.
+async fn follow_fees(fees: Weak<SyncMutex<Fees>>, client: Client, facilitator: String, rails: Vec<Rail>) {
+    loop {
+        sleep(FEES_EVERY).await;
+        let Some(fees) = fees.upgrade() else { return };
+        match listed_fees(&client, &facilitator, &rails).await {
+            Ok(now) => {
+                let mut fees = fees.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                fees.before = std::mem::replace(&mut fees.now, now);
+            }
+            Err(error) => eprintln!("keryx-gateway: the x402 settlement fees could not be read: {error:#}"),
+        }
+    }
+}
+
 fn usd_text(units: u64) -> String {
     let fraction = format!("{:06}", units % 1_000_000);
     let fraction = fraction.trim_end_matches('0');
@@ -873,6 +995,12 @@ mod tests {
         assert_eq!(usdc_units("0.000001").unwrap(), 1);
         for bad in ["", "0", "0.0000001", "1e2", "-1", "0,05", ".5", "1.2.3"] {
             assert!(usdc_units(bad).is_err(), "{bad} was accepted");
+        }
+        for (usd, units) in [("0", 0), ("0.00133", 1_330), ("0.0000011", 2)] {
+            assert_eq!(fee_units(usd), Some(units));
+        }
+        for bad in ["", "-0.1", "1", "NaN", "inf"] {
+            assert_eq!(fee_units(bad), None, "{bad} was accepted");
         }
         assert_eq!(usd_text(50_000), "0.05");
         assert_eq!(usd_text(1_000_000), "1.00");

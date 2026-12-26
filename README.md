@@ -169,11 +169,10 @@ A gateway can also sell its requests to agents that hold no KRX. With x402 enabl
 
 If the connection drops, an agent may not know whether it paid, and its x402 client signs a new payment when it tries again. To make that retry safe, the gateway supports the x402 [`payment-identifier`](https://docs.x402.org/extensions/payment-identifier) extension: the agent picks one identifier per request and sends it with every attempt. The same identifier from the same payer returns the saved answer, and the new payment is not collected. The same identifier with a different request is refused with `409 idempotency_conflict`. Identifiers are kept for 48 hours. Without one, a retry signed as a new payment is a new purchase.
 
-Payments are verified and settled by a facilitator, [PayAI](https://facilitator.payai.network) by default, which needs no account and pays the network fees. Set `KERYX_GATEWAY_X402_CONFIG` to a JSON file:
+Payments are verified and settled by a facilitator, [PayAI](https://facilitator.payai.network) by default, which pays the network fees and charges a small [fee per settlement](https://facilitator.payai.network/pricing), taken from credits. A receiving address starts with 1,000 free credits, worth $1 of fees. The gateway cannot use a paid PayAI account yet, so payments can no longer be collected once they are spent. Set `KERYX_GATEWAY_X402_CONFIG` to a JSON file:
 
 ```json
 {
-  "prices_usd": { "keryx-t0": "0.01", "keryx-t1": "0.02", "keryx-t2": "0.03", "keryx-t7": "0.08" },
   "pay_to": {
     "base": "0xYourBaseAddress",
     "solana": "YourSolanaAddress"
@@ -183,14 +182,15 @@ Payments are verified and settled by a facilitator, [PayAI](https://facilitator.
 
 | Field | Meaning |
 | --- | --- |
-| `prices_usd` | Price of one request per model, in USD. A model left out cannot be paid for. |
 | `pay_to` | Where USDC is received. Give `base`, `solana` or both; each given network is offered to agents. |
+| `prices_usd` | Optional. A fixed price per request instead of the network's, per model, in USD: `{ "keryx-t2": "0.03" }`. No fee is added to it, and a model left out cannot be paid for. |
+| `fees_usd` | Optional. The settlement fee added to a request, as `base` and `solana` amounts in USD. By default it is read every hour from the facilitator's price list. |
 | `facilitator` | Optional. Another x402 facilitator URL. |
 | `max_timeout_seconds` | Optional, default 300, or more when `KERYX_GATEWAY_WAIT_SECONDS` is above 180. How long a signed payment stays valid. At least the wait plus 120 seconds. |
 | `rpc` | Optional. The JSON-RPC nodes used for that check, as `base` and `solana` URLs. Free public nodes by default; they limit requests, so set your own for real traffic. |
 | `testnet` | Optional. `true` uses Base Sepolia and Solana devnet, for tests with free test USDC. |
 
-`GET /v1/models` then lists the USD price of each model and can be read without the key. The prices are fixed by the operator: the gateway's wallet pays the KRX cost, which from First Contact grows with the prompt and `max_tokens`, so set them above the cost of the longest request you accept and use `KERYX_GATEWAY_MAX_COST_SOMPI` to refuse longer ones. A refused request is not charged. The per-request cap and the daily limit still apply to every request. A conversation paid this way is limited to one byte per token of the model's context, about 64 KB, so that it can never be too long for the miners once the gateway has paid for it. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
+Each request costs exactly its Keryx price in dollars, which depends on the model, the prompt and `max_tokens`, plus what the facilitator charges to settle the payment on the chosen network. The `402` reply gives that amount before anything is signed, and `GET /v1/models` lists what it is made of without a key. The text the gateway may add, the date and web results, is counted at its largest size. Use `KERYX_GATEWAY_MAX_COST_SOMPI` to refuse requests that cost your wallet more KRX than you accept. A refused request is not charged. The per-request cap and the daily limit still apply to every request. A conversation paid this way is limited to one byte per token of the model's context, about 64 KB, so that it can never be too long for the miners once the gateway has paid for it. The daily limit is required with x402, and shared with the operator's own requests: a payment can turn out to be uncollectable after the Keryx request is paid, and this limit caps what such requests can cost. A payer with three uncollected answers in a day is refused.
 
 If the facilitator does not say clearly whether it collected a payment, the gateway looks the payment up on Base or Solana. It collects another payment for the same request only once the first is known to be lost. Until then it answers `502 settlement_unconfirmed`, and the agent can retry.
 
@@ -231,15 +231,15 @@ The examples disable client retries, because a retry without the same `Idempoten
 
 ## Hosted accounts for agents
 
-`keryx-agent-api` gives each agent an account with an API key and spending limits per request and per day. An account is paid either from a wallet the operator holds, or from a KRX deposit that only its owner can withdraw: the service can spend it on inference requests only, and the last request of a deposit is completed by the service, so a deposit of ten times the price of a request pays ten requests.
+`keryx-agent-api` gives each agent an account with an API key and spending limits per request and per day. An account is paid either from a wallet the operator holds, or from a KRX deposit that only its owner can withdraw: the service can spend it on inference requests only. Each request is charged its exact price at the current KRX rate.
 
 The agent submits a request with `POST /v1/agent/requests` (a `request_key` that makes retries safe, the `tier`, a spending cap `max_cost_sompi`, and a `prompt` or a `decision`), then reads the answer with `GET /v1/agent/requests/{request_id}`. `GET /v1/account` shows the deposit, its balance and the limits. [MCP.md](MCP.md) describes the HTTP API in full, the same tools over MCP, and how to run the service.
 
 ## Run the hosted service
 
-This part is for operators of `keryx-agent-api`. The service handles the models served before First Contact; it does not support the upgrade yet.
+This part is for operators of `keryx-agent-api`.
 
-The server needs a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`, listening for JSON wRPC on `127.0.0.1:24110` (add `--rpclisten-json=127.0.0.1:24110` to the node's command if needed). It listens for HTTP on `127.0.0.1:8787`.
+The server needs a synced Keryx node running `v1.7.0-PoM` with `--utxoindex`, listening for JSON wRPC on `127.0.0.1:24110` (add `--rpclisten-json=127.0.0.1:24110` to the node's command if needed). It listens for HTTP on `127.0.0.1:8787`.
 
 ```bash
 KERYX_TRUST_PROXY=1 ./keryx-agent-api
@@ -253,7 +253,6 @@ curl http://127.0.0.1:8787/v1/models
 | `KERYX_API_PORT` | `8787`. Update `nginx.conf` if you change this port. |
 | `KERYX_API_DATA_DIR` | `keryx-relay-mainnet` or `keryx-relay-testnet-10`. Holds request tracking, accounts and their wallets. |
 | `KERYX_DEPOSIT_SIGNUP` | `0`. Set it to `1` to let anyone open a deposit account online (`POST /v1/deposits`). |
-| `KERYX_AGENT_FLOAT_KEY_FILE` | Unset. A file holding the 64-hex private key of the service float. Required to open deposit accounts: their script lets the float complete a last request paid from an output worth exactly one request, adding a small input and getting it back. Fund the float's address with a few outputs of at least 0.2 KRX. |
 | `KERYX_TRUST_PROXY` | `0`. Set it to `1` behind the supplied `nginx.conf` so the server rate-limits by the client IP that nginx reports. Leave it at `0` when clients reach the server directly. |
 
 ### Publish the service over HTTPS
@@ -293,7 +292,7 @@ printf '%s\n' 'Explain the role of Proof-of-Model in two sentences.' > prompt.tx
 
 `prepare` takes the tier, the prompt file, the maximum cost in sompi and the token limit. It encrypts, signs and saves the transaction locally, and prints its ID. `submit` broadcasts it and `result` shows the decrypted answer once available. If a submission's outcome is uncertain, run `submit` again with the same transaction ID: the signed transaction is reused.
 
-For a decision, save a `decision` object ([example](MCP.md#decisions-on-h18)) to `decision.json` and run `keryx-agent prepare-decision 0 decision.json 80000000`, then the same `submit` and `result`. `keryx-agent export TRANSACTION_ID` prints the JSON that an HTTP integration can POST to `/v1/requests`.
+For a decision, save a `decision` object ([example](MCP.md#decisions)) to `decision.json` and run `keryx-agent prepare-decision 0 decision.json 80000000`, then the same `submit` and `result`. `keryx-agent export TRANSACTION_ID` prints the JSON that an HTTP integration can POST to `/v1/requests`.
 
 | Client variable | Default and usage |
 | --- | --- |
